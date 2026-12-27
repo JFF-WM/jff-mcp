@@ -1,10 +1,13 @@
-//! Which protocols jff offers.
+//! Which protocols jff offers, and typing what no key is for.
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{jff, refuse, run, Result};
 
@@ -15,38 +18,204 @@ fn word(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_ne_bytes(bytes.try_into().ok()?))
 }
 
+/// A connection to jff, just enough of one for what is needed here.
+struct Wire {
+    stream: UnixStream,
+    data: Vec<u8>,
+}
+
+impl Wire {
+    fn connect(display: &Path) -> Result<Self> {
+        let stream = UnixStream::connect(display)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        Ok(Self { stream, data: Vec::new() })
+    }
+
+    fn send(&mut self, object: u32, request: u32, args: &[u32]) -> Result<()> {
+        Ok(self.stream.write_all(&message(object, request, args))?)
+    }
+
+    /// The next event: whose, which one and what is in it.
+    fn event(&mut self) -> Result<(u32, u32, Vec<u8>)> {
+        let mut part = [0; 65536];
+        loop {
+            if let (Some(object), Some(head)) = (word(&self.data, 0), word(&self.data, 4)) {
+                let size = (head >> 16) as usize;
+                if size < 8 {
+                    refuse!("jff sent something odd");
+                }
+                if self.data.len() >= size {
+                    let body = self.data.drain(..size).skip(8).collect();
+                    return Ok((object, head & 0xffff, body));
+                }
+            }
+            let count = self.stream.read(&mut part)?;
+            if count == 0 {
+                refuse!("jff closed the connection");
+            }
+            self.data.extend_from_slice(&part[..count]);
+        }
+    }
+
+    /// The registry: number, name and version. Takes the ids 2 and 3.
+    fn globals(&mut self) -> Result<Vec<(u32, String, u32)>> {
+        self.send(DISPLAY, GET_REGISTRY, &[2])?;
+        self.send(DISPLAY, SYNC, &[3])?;
+        let mut found = Vec::new();
+        loop {
+            match self.event()? {
+                (3, ..) => return Ok(found),
+                (2, 0, body) => {
+                    let length = word(&body, 4).unwrap_or(0) as usize;
+                    let name = body.get(8..(7 + length).max(8)).unwrap_or_default();
+                    let version = word(&body, body.len().saturating_sub(4)).unwrap_or(0);
+                    let number = word(&body, 0).unwrap_or(0);
+                    found.push((number, String::from_utf8_lossy(name).into_owned(), version));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+const DISPLAY: u32 = 1;
+const SYNC: u32 = 0;
+const GET_REGISTRY: u32 = 1;
+
+fn message(object: u32, request: u32, args: &[u32]) -> Vec<u8> {
+    let size = 8 + 4 * args.len() as u32;
+    let head = [object, size << 16 | request];
+    head.iter().chain(args).flat_map(|word| word.to_ne_bytes()).collect()
+}
+
 /// Name and version of everything in the registry.
 fn globals_of(display: &str) -> Result<Globals> {
-    let mut stream = UnixStream::connect(jff::runtime_dir().join(display))?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    // wl_display.get_registry(2), wl_display.sync(3)
-    for request in [1, 12 << 16 | 1, 2, 1, 12 << 16, 3_u32] {
-        stream.write_all(&request.to_ne_bytes())?;
+    let globals = Wire::connect(&jff::runtime_dir().join(display))?.globals()?;
+    Ok(globals.into_iter().map(|(_, name, version)| (name, version)).collect())
+}
+
+/// The keys that type letters, digits and signs, as some apps go by the place of a key.
+const KEYS: [std::ops::RangeInclusive<u32>; 4] = [2..=13, 16..=27, 30..=41, 43..=53];
+const TAB: u32 = 15;
+const RETURN: u32 = 28;
+
+/// Types what the keyboard layout has no keys for, on a keyboard made for this text.
+pub fn type_any(display: &Path, text: &str) -> Result<()> {
+    let free: Vec<u32> = KEYS.into_iter().flatten().collect();
+    let mut rest = text.chars().peekable();
+    while rest.peek().is_some() {
+        let (mut letters, mut presses) = (Vec::new(), Vec::new());
+        while let Some(&letter) = rest.peek() {
+            presses.push(match letter {
+                '\n' => RETURN,
+                '\t' => TAB,
+                _ => {
+                    let at = letters.iter().position(|known| *known == letter);
+                    let at = at.unwrap_or(letters.len());
+                    let Some(key) = free.get(at) else { break };
+                    if at == letters.len() {
+                        letters.push(letter);
+                    }
+                    *key
+                }
+            });
+            rest.next();
+        }
+        let keys = free.iter().zip(&letters);
+        let mut keys: Vec<_> =
+            keys.map(|(key, letter)| (*key, format!("U{:04X}", u32::from(*letter)))).collect();
+        keys.extend([(TAB, "Tab".into()), (RETURN, "Return".into())]);
+        type_with(display, &keymap(&keys), &presses)?;
     }
-    let (mut found, mut data, mut part) = (Globals::new(), Vec::new(), [0; 65536]);
+    Ok(())
+}
+
+fn keymap(keys: &[(u32, String)]) -> String {
+    let codes: String = keys.iter().map(|(key, _)| format!("<K{key}> = {};", key + 8)).collect();
+    let symbols: String =
+        keys.iter().map(|(key, symbol)| format!("key <K{key}> {{[ {symbol} ]}};")).collect();
+    format!(
+        "xkb_keymap {{ xkb_keycodes \"text\" {{ minimum = 8; maximum = 255; {codes} }}; \
+         xkb_types \"text\" {{ include \"complete\" }}; \
+         xkb_compatibility \"text\" {{ include \"complete\" }}; \
+         xkb_symbols \"text\" {{ {symbols} }}; }};\0"
+    )
+}
+
+fn type_with(display: &Path, keymap: &str, presses: &[u32]) -> Result<()> {
+    const MANAGER: &str = "zwp_virtual_keyboard_manager_v1";
+    let mut wire = Wire::connect(display)?;
+    let globals = wire.globals()?;
+    let mut bind = |name: &str, id: u32| -> Result<()> {
+        let Some((number, ..)) = globals.iter().find(|(_, known, _)| known == name) else {
+            refuse!("jff does not offer {name}");
+        };
+        let mut padded = name.as_bytes().to_vec();
+        padded.resize((name.len() + 1).next_multiple_of(4), 0);
+        let mut args = vec![*number, name.len() as u32 + 1];
+        args.extend((0..padded.len() / 4).filter_map(|at| word(&padded, at * 4)));
+        args.extend([1, id]);
+        wire.send(2, 0, &args)
+    };
+    bind("wl_seat", 4)?;
+    bind(MANAGER, 5)?;
+    wire.send(5, 0, &[4, 6])?;
+    // SAFETY: a plain call, and what it returns is checked and nobody else's.
+    let mut file = unsafe {
+        let fd = libc::memfd_create(c"keymap".as_ptr(), libc::MFD_CLOEXEC);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        File::from_raw_fd(fd)
+    };
+    file.write_all(keymap.as_bytes())?;
+    // keymap: format 1 is xkb, the descriptor goes beside it
+    send_with(&wire.stream, &message(6, 0, &[1, keymap.len() as u32]), &file)?;
+    let start = Instant::now();
+    for key in presses {
+        for down in [1, 0] {
+            wire.send(6, 1, &[start.elapsed().as_millis() as u32, *key, down])?;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    wire.send(DISPLAY, SYNC, &[7])?;
     loop {
-        let count = stream.read(&mut part)?;
-        if count == 0 {
-            refuse!("jff closed the connection");
-        }
-        data.extend_from_slice(&part[..count]);
-        while let (Some(object), Some(head)) = (word(&data, 0), word(&data, 4)) {
-            let size = (head >> 16) as usize;
-            if size < 8 || data.len() < size {
-                break;
+        match wire.event()? {
+            (7, ..) => return Ok(()),
+            (DISPLAY, 0, body) => {
+                refuse!(
+                    "jff refused it: {}",
+                    String::from_utf8_lossy(body.get(12..).unwrap_or(&[]))
+                )
             }
-            let body: Vec<u8> = data.drain(..size).skip(8).collect();
-            if object == 3 {
-                return Ok(found);
-            }
-            if object == 2 && head & 0xffff == 0 {
-                let length = word(&body, 4).unwrap_or(0) as usize;
-                let name = body.get(8..(7 + length).max(8)).unwrap_or_default();
-                let version = word(&body, body.len().saturating_sub(4)).unwrap_or(0);
-                found.insert(String::from_utf8_lossy(name).into_owned(), version);
-            }
+            _ => {}
         }
     }
+}
+
+fn send_with(stream: &UnixStream, bytes: &[u8], file: &File) -> Result<()> {
+    let mut part = libc::iovec { iov_base: bytes.as_ptr() as *mut _, iov_len: bytes.len() };
+    // u64 for the alignment of cmsghdr
+    let mut control = [0_u64; 8];
+    // SAFETY: all it points to lives until after the call, and `control` has room for one
+    // descriptor.
+    let sent = unsafe {
+        let mut head: libc::msghdr = std::mem::zeroed();
+        head.msg_iov = &mut part;
+        head.msg_iovlen = 1;
+        head.msg_control = control.as_mut_ptr().cast();
+        head.msg_controllen = libc::CMSG_SPACE(size_of::<RawFd>() as u32) as _;
+        let first = libc::CMSG_FIRSTHDR(&head);
+        (*first).cmsg_level = libc::SOL_SOCKET;
+        (*first).cmsg_type = libc::SCM_RIGHTS;
+        (*first).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as u32) as _;
+        libc::CMSG_DATA(first).cast::<RawFd>().write_unaligned(file.as_raw_fd());
+        libc::sendmsg(stream.as_raw_fd(), &head, libc::MSG_NOSIGNAL)
+    };
+    if sent != bytes.len() as isize {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
 }
 
 /// For the child of [`seen_by`].

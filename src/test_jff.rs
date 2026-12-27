@@ -100,7 +100,8 @@ fn write_bus_config(tmp: &Path) -> Result<()> {
     fs::create_dir_all(tmp.join("bus/services"))?;
     if let Some(launcher) = LAUNCHERS.iter().find(|path| Path::new(path).is_file()) {
         let service = format!(
-            "[D-BUS Service]\nName=org.a11y.Bus\nExec={launcher} --a11y=1 --screen-reader=1\n"
+            "[D-BUS Service]\nName=org.a11y.Bus\n\
+             Exec=/usr/bin/env GSETTINGS_BACKEND=memory {launcher}\n"
         );
         fs::write(tmp.join("bus/services/org.a11y.Bus.service"), service)?;
     }
@@ -492,8 +493,9 @@ pub fn supervise(fds: &[&str]) -> Result<()> {
         .args(["--config-file=/tmp/bus/config", "--nofork", "--nopidfile"])
         .stdin(Stdio::null())
         .spawn();
-    if let Err(err) = bus {
-        eprintln!("no D-Bus: {err}");
+    match bus {
+        Ok(_) => drop(std::thread::spawn(crate::ui::enable)),
+        Err(err) => eprintln!("no D-Bus: {err}"),
     }
     let fds = fds.iter().map(|fd| fd.parse()).collect::<Result<Vec<RawFd>, _>>()?;
     for &fd in &fds {

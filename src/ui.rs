@@ -12,7 +12,7 @@ use serde_json::Value;
 use zbus::blocking::connection::Builder;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
-use crate::{jff, refuse, Refused, Result};
+use crate::{jff, refuse, wayland, Refused, Result};
 
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const ACTION: &str = "org.a11y.atspi.Action";
@@ -156,6 +156,29 @@ impl Element {
     }
 }
 
+/// In the sandbox: has the apps tell what is on their windows. Asked over D-Bus, as not every
+/// at-spi-bus-launcher has options for it.
+pub fn enable() {
+    let bus = (0..100).find_map(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        Builder::address("unix:path=/run/test/bus").ok()?.build().ok()
+    });
+    let Some(bus) = bus else { return };
+    // the second one is not in all versions
+    for name in ["IsEnabled", "ScreenReaderEnabled"] {
+        let result = bus.call_method(
+            Some("org.a11y.Bus"),
+            "/org/a11y/bus",
+            Some("org.freedesktop.DBus.Properties"),
+            "Set",
+            &("org.a11y.Status", name, zbus::zvariant::Value::from(true)),
+        );
+        if let Err(err) = result {
+            eprintln!("{name}: {err}");
+        }
+    }
+}
+
 impl Ui {
     /// `run` is what the sandbox has as /run/test.
     pub fn connect(run: &Path) -> Result<Self> {
@@ -175,7 +198,9 @@ impl Ui {
                 &(),
             )
             .and_then(|reply| reply.body().deserialize())
-            .map_err(|err| Refused(format!("the package at-spi2-core is needed: {err}")))?;
+            .map_err(|err| {
+                Refused(format!("apps cannot be read, at-spi2-core is missing or fails: {err}"))
+            })?;
         let outside = address.replace("/run/test", &run.to_string_lossy());
         let bus = Builder::address(outside.as_str())?
             // an app that hangs must not hang this
@@ -608,6 +633,9 @@ fn title(id: u64, window: &Value) -> String {
 
 /// Into whatever has the focus.
 pub fn type_text(socket: &Path, text: &str) -> Result<()> {
+    if !text.is_ascii() {
+        return wayland::type_any(&socket.with_file_name(jff::display(socket)), text);
+    }
     for letter in text.chars() {
         let key = match letter {
             '\n' => "Return".to_string(),
