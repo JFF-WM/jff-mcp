@@ -1,8 +1,10 @@
 //! MCP server for jff: reads the running one, and has a test jff of its own to play with.
 //!
 //! The running jff is only read. The test jff is a window with a second jff in a sandbox: no
-//! network, no home folder, no way to the session around it.
+//! network, no home folder, no way to the session around it. The AI desktop is the same with
+//! what the user gave it.
 
+mod desktop;
 mod inside;
 mod jff;
 mod logs;
@@ -39,7 +41,14 @@ MCP server for jff. An AI app starts it without arguments.
 
   jff-mcp install     add it to Claude Desktop
   jff-mcp uninstall   take it out again
-  jff-mcp check       try every read once, without an AI";
+  jff-mcp check       try every read once, without an AI
+
+The AI desktop is a second jff with internet and a home folder that stays. It is
+off until you turn it on, and sees none of your files but these:
+
+  jff-mcp desktop [on | off]        turn it on or off, or show how it is
+  jff-mcp share [--write] FOLDER    let it read a folder, or change it too
+  jff-mcp unshare FOLDER            take it back";
 
 pub fn home() -> PathBuf {
     std::env::home_dir().unwrap_or_else(|| "/".into())
@@ -61,6 +70,8 @@ fn main() -> ExitCode {
         ["install"] => setup::configure(true),
         ["uninstall"] => setup::configure(false),
         ["check"] => setup::check(),
+        ["desktop" | "share" | "unshare", ..] => desktop::command(&words),
+        ["in-network", ref command @ ..] => desktop::in_network(command),
         ["supervise", ref fds @ ..] => test_jff::supervise(fds),
         ["globals", display, process] => wayland::print_as(display, process),
         _ => {

@@ -10,6 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use crate::desktop::{self, Desktop};
 use crate::logs::{self, Want};
 use crate::ui::{self, Ui};
 use crate::{folder, inside, jff, refuse, run, Refused, Result};
@@ -42,6 +43,10 @@ fn cache() -> PathBuf {
 /// The sandbox has its `tmp` as /tmp and its `run` as /run/test.
 fn dir() -> PathBuf {
     cache().join("test")
+}
+
+pub fn sandbox_log() -> PathBuf {
+    dir().join("sandbox.log")
 }
 
 fn built() -> PathBuf {
@@ -135,10 +140,14 @@ fn png_files(folder: &Path, found: &mut Vec<PathBuf>) {
 #[derive(Default)]
 pub struct TestJff {
     test: Option<Child>,
+    /// What connects the AI desktop to the internet.
+    network: Option<Child>,
     build: Option<Child>,
     ui: Option<Ui>,
     /// How many commands ran in this one.
     runs: usize,
+    /// Where jff saves its screenshots.
+    pictures: PathBuf,
 }
 
 impl Drop for TestJff {
@@ -174,7 +183,15 @@ impl TestJff {
         refuse!("the test jff did not start:\n{log}\n{sandbox}");
     }
 
-    pub fn start(&mut self, build: Option<&str>, config: &str) -> Result<String> {
+    /// `desktop` is for the AI desktop.
+    pub fn start(&mut self, build: Option<&str>, config: &str, desktop: bool) -> Result<String> {
+        let shares = match desktop {
+            true => Some(Desktop::load()?).filter(|desktop| desktop.on),
+            false => None,
+        };
+        if desktop && shares.is_none() {
+            refuse!("the AI desktop is off, only the user can turn it on: `jff-mcp desktop on`");
+        }
         let fix = match build.unwrap_or("installed") {
             "installed" => false,
             "fix" => true,
@@ -189,14 +206,15 @@ impl TestJff {
         self.stop();
         let dir = dir();
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("tmp/home/.config/jff"))?;
-        fs::write(dir.join("tmp/home/.config/jff/config.kdl"), config)?;
+        fs::create_dir_all(dir.join("tmp/home"))?;
+        fs::write(dir.join("config.kdl"), config)?;
         fs::DirBuilder::new().mode(0o700).create(dir.join("run"))?;
         write_bus_config(&dir.join("tmp"))?;
 
         bwrap.arg("--bind").arg(dir.join("tmp")).arg("/tmp");
         bwrap.arg("--bind").arg(dir.join("run")).arg("/run/test");
         bwrap.arg("--ro-bind").arg(std::env::current_exe()?).arg("/run/jff-mcp");
+        bwrap.arg("--ro-bind").arg(dir.join("config.kdl")).arg("/run/config.kdl");
         bwrap.args(["--ro-bind", "/sys", "/sys"]);
         bwrap.args(["--ro-bind-try", "/var/cache/fontconfig", "/var/cache/fontconfig"]);
         let devices = fs::read_dir("/dev")?.flatten().map(|entry| entry.path());
@@ -227,6 +245,22 @@ impl TestJff {
                 ("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1"),
             ],
         );
+        self.pictures = dir.join("tmp/home");
+        let mut folders = Vec::new();
+        if let Some(shares) = &shares {
+            bwrap.arg("--share-net");
+            desktop::add_name_server(&mut bwrap, &dir)?;
+            bwrap.arg("--bind").arg(desktop::make_home()?).arg("/tmp/home");
+            // not in the home that stays, they would pile up
+            self.pictures = dir.join("pictures");
+            fs::create_dir(&self.pictures)?;
+            bwrap.arg("--bind").arg(&self.pictures).arg("/tmp/home/Pictures/Screenshots");
+            for shared in shares.there() {
+                let how = if shared.write { "--bind" } else { "--ro-bind" };
+                bwrap.arg(how).arg(&shared.path).arg(&shared.path);
+                folders.push(shared.clone());
+            }
+        }
         // Only connections go in, not the socket.
         let connect = |_| UnixStream::connect(&outside);
         let streams = (0..STARTS).map(connect).collect::<Result<Vec<_>, _>>()?;
@@ -236,18 +270,28 @@ impl TestJff {
             unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_SETFD, 0) };
             bwrap.arg(stream.as_raw_fd().to_string());
         }
-        let log = File::create(dir.join("sandbox.log"))?;
+        let log = File::create(sandbox_log())?;
         bwrap.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
-        self.test = Some(bwrap.spawn()?);
+        if desktop {
+            let [test, network] = desktop::start(&bwrap, &dir)?;
+            (self.test, self.network) = (Some(test), Some(network));
+        } else {
+            self.test = Some(bwrap.spawn()?);
+        }
         drop(streams);
         self.wait_for_it()?;
-        Ok(format!("The test jff ({}) is up.", if fix { "fix" } else { "installed" }))
+        let build = if fix { "fix" } else { "installed" };
+        if desktop {
+            let folders = desktop::list(folders.into_iter());
+            return Ok(format!("The AI desktop ({build}) is up, with internet.\n{folders}"));
+        }
+        Ok(format!("The test jff ({build}) is up."))
     }
 
     pub fn stop(&mut self) {
         self.ui = None;
         self.runs = 0;
-        if let Some(mut child) = self.test.take() {
+        for mut child in self.test.take().into_iter().chain(self.network.take()) {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -402,7 +446,7 @@ impl TestJff {
             return inside::read(&run, path.strip_prefix("/run/test")?);
         }
         // Not with grim: a jff in a window says its screen is upside down, and grim turns it.
-        let home = dir().join("tmp/home");
+        let home = self.pictures.clone();
         let pictures = || {
             let mut found = Vec::new();
             png_files(&home, &mut found);
@@ -485,8 +529,21 @@ fn split_name(rest: &str) -> (&str, &str) {
     (name, text.trim_start())
 }
 
+/// In the sandbox, where a link in the home folder that stays leads nowhere else.
+fn write_config() -> Result<()> {
+    let config = fs::read("/run/config.kdl")?;
+    let folder = Path::new("/tmp/home/.config/jff");
+    let file = folder.join("config.kdl");
+    if !config.is_empty() || !file.exists() {
+        fs::create_dir_all(folder)?;
+        fs::write(file, config)?;
+    }
+    Ok(())
+}
+
 /// In the sandbox: runs jff, and again after it was killed.
 pub fn supervise(fds: &[&str]) -> Result<()> {
+    write_config()?;
     let order = Path::new("/tmp/order");
     // jff and the apps do without it when it is not installed
     let bus = Command::new("dbus-daemon")

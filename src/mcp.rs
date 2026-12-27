@@ -7,7 +7,7 @@ use serde_json::{json, Map, Value};
 
 use crate::logs::{self, Want};
 use crate::test_jff::{self, TestJff};
-use crate::{jff, picture, refuse, wayland, Result};
+use crate::{desktop, jff, picture, refuse, wayland, Result};
 
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_TEXT: usize = 16_000;
@@ -84,6 +84,17 @@ fn tools() -> Vec<Value> {
             "full": {"type": "boolean", "description": "nothing cut, hidden or put together"},
         })
     };
+    let mut start = json!({
+        "build": {"type": "string", "enum": ["installed", "fix"]},
+        "config": {"type": "string"},
+    });
+    // only with the user's yes, and no words about it without
+    if desktop::is_on() {
+        let about = "open the AI desktop instead: it has internet, a home folder that stays, and \
+                     the folders the user shared, the answer names them. All jff_test_ tools work \
+                     on it";
+        start["desktop"] = json!({"type": "boolean", "description": about});
+    }
     let mut tools = vec![
         tool(
             "jff_query",
@@ -136,10 +147,7 @@ fn tools() -> Vec<Value> {
             "Open a second jff in a window, in a sandbox without network, home folder or a way to \
              the real session. It starts afresh each time. `fix` runs what jff_test_build built, \
              `installed` the installed jff. `config` is the text of its config.kdl.",
-            json!({
-                "build": {"type": "string", "enum": ["installed", "fix"]},
-                "config": {"type": "string"},
-            }),
+            start,
             false,
         ),
         tool(
@@ -239,7 +247,8 @@ fn call(test: &mut TestJff, name: &str, args: &Args) -> Result<Answer> {
             return Ok(picture(picture::screenshot(window, monitor)?));
         }
         "jff_test_start" => {
-            test.start(args.text("build")?, args.text("config")?.unwrap_or_default())?
+            let desktop = args.0.get("desktop") == Some(&Value::Bool(true));
+            test.start(args.text("build")?, args.text("config")?.unwrap_or_default(), desktop)?
         }
         "jff_test_stop" => {
             test.stop();
