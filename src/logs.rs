@@ -1,13 +1,12 @@
 //! Logs, made short: they are read by somebody who pays for every word.
 
 use std::collections::VecDeque;
-use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use regex_lite::Regex;
 
-use crate::{folder, home, refuse, Result};
+use crate::{folder, home, inside, refuse, Result};
 
 const MAX_LINE: usize = 300;
 const NOISE: &[&str] = &[
@@ -86,7 +85,8 @@ fn tidy(lines: impl Iterator<Item = String>, want: &Want) -> String {
 }
 
 pub fn tail(path: &Path, want: &Want) -> String {
-    let Ok(file) = File::open(path) else {
+    let open = |root: &Path| inside::file(root, path.file_name()?.as_ref()).ok();
+    let Some(file) = path.parent().and_then(open) else {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         return format!("no {name} yet");
     };

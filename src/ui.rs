@@ -12,7 +12,7 @@ use serde_json::Value;
 use zbus::blocking::connection::Builder;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
-use crate::{jff, refuse, wayland, Refused, Result};
+use crate::{inside, jff, refuse, wayland, Refused, Result};
 
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const ACTION: &str = "org.a11y.atspi.Action";
@@ -182,13 +182,12 @@ pub fn enable() {
 impl Ui {
     /// `run` is what the sandbox has as /run/test.
     pub fn connect(run: &Path) -> Result<Self> {
-        let session =
-            Builder::address(format!("unix:path={}", run.join("bus").display()).as_str())?
-                .method_timeout(Duration::from_secs(5))
-                .build()
-                .map_err(|err| {
-                    Refused(format!("no D-Bus in the test jff, is dbus installed? {err}"))
-                })?;
+        let session = Builder::async_io_unix_stream(inside::connect_to(&run.join("bus"))?)
+            .method_timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|err| {
+                Refused(format!("no D-Bus in the test jff, is dbus installed? {err}"))
+            })?;
         let address: String = session
             .call_method(
                 Some("org.a11y.Bus"),
@@ -201,8 +200,12 @@ impl Ui {
             .map_err(|err| {
                 Refused(format!("apps cannot be read, at-spi2-core is missing or fails: {err}"))
             })?;
-        let outside = address.replace("/run/test", &run.to_string_lossy());
-        let bus = Builder::address(outside.as_str())?
+        // whoever answered may be anything, so only a socket in there will do
+        let path = address.split(',').next().and_then(|a| a.strip_prefix("unix:path=/run/test/"));
+        let Some(path) = path else {
+            refuse!("apps cannot be read, their bus is at {address:?}");
+        };
+        let bus = Builder::async_io_unix_stream(inside::connect(run, path.as_ref())?)
             // an app that hangs must not hang this
             .method_timeout(Duration::from_millis(1500))
             .build()?

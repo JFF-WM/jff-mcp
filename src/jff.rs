@@ -1,13 +1,12 @@
 //! Requests to jff, as `jff msg` sends them.
 
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::{refuse, Refused, Result};
+use crate::{inside, refuse, Refused, Result};
 
 /// What an argument has to look like.
 #[derive(Clone, Copy, PartialEq)]
@@ -61,7 +60,7 @@ pub fn runtime_dir() -> PathBuf {
 
 /// One request and its answer.
 pub fn talk(socket: &Path, line: &str) -> Result<String> {
-    let mut stream = UnixStream::connect(socket)?;
+    let mut stream = inside::connect_to(socket)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     stream.write_all(format!("{line}\n").as_bytes())?;

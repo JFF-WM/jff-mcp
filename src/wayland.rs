@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use crate::{jff, refuse, run, Result};
+use crate::{inside, jff, refuse, run, Result};
 
 type Globals = BTreeMap<String, u32>;
 
@@ -26,7 +26,7 @@ struct Wire {
 
 impl Wire {
     fn connect(display: &Path) -> Result<Self> {
-        let stream = UnixStream::connect(display)?;
+        let stream = inside::connect_to(display)?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         Ok(Self { stream, data: Vec::new() })
     }

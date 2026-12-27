@@ -3,6 +3,7 @@
 //! The running jff is only read. The test jff is a window with a second jff in a sandbox: no
 //! network, no home folder, no way to the session around it.
 
+mod inside;
 mod jff;
 mod logs;
 mod mcp;

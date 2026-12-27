@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::logs::{self, Want};
 use crate::ui::{self, Ui};
-use crate::{folder, jff, refuse, run, Refused, Result};
+use crate::{folder, inside, jff, refuse, run, Refused, Result};
 
 /// Each start of the test jff uses up one connection to the jff around it.
 const STARTS: usize = 12;
@@ -86,8 +86,7 @@ fn set_env(bwrap: &mut Command, vars: &[(&str, &str)]) {
 
 /// How often the test jff ended, it is started again after a crash.
 fn deaths() -> usize {
-    let log = fs::read(dir().join("tmp/jff.log")).unwrap_or_default();
-    String::from_utf8_lossy(&log).matches("== jff ended").count()
+    inside::text(&dir().join("tmp"), "jff.log").matches("== jff ended").count()
 }
 
 /// The D-Bus of the sandbox, only with what apps need to tell what is on their windows.
@@ -138,6 +137,8 @@ pub struct TestJff {
     test: Option<Child>,
     build: Option<Child>,
     ui: Option<Ui>,
+    /// How many commands ran in this one.
+    runs: usize,
 }
 
 impl Drop for TestJff {
@@ -179,7 +180,8 @@ impl TestJff {
             "fix" => true,
             _ => refuse!("build is `installed` or `fix`"),
         };
-        if fix && !built().join("jff").is_file() {
+        let plain = |name| fs::symlink_metadata(built().join(name)).is_ok_and(|m| m.is_file());
+        if fix && !(plain("jff") && plain("jff-keep")) {
             refuse!("nothing is built yet, use jff_test_build");
         }
         let outside = jff::runtime_dir().join(jff::display(&jff::find()?));
@@ -244,6 +246,7 @@ impl TestJff {
 
     pub fn stop(&mut self) {
         self.ui = None;
+        self.runs = 0;
         if let Some(mut child) = self.test.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -254,7 +257,7 @@ impl TestJff {
     pub fn kill(&mut self) -> Result<String> {
         self.socket()?;
         let before = deaths();
-        File::create(dir().join("tmp/order"))?;
+        inside::create(&dir().join("tmp"), "order")?;
         let end = Instant::now() + Duration::from_secs(5);
         while Instant::now() < end {
             if deaths() > before {
@@ -268,7 +271,7 @@ impl TestJff {
 
     fn ui(&mut self) -> Result<&mut Ui> {
         if self.ui.is_none() {
-            self.ui = Some(Ui::connect(&dir().join("run").canonicalize()?)?);
+            self.ui = Some(Ui::connect(&dir().join("run"))?);
         }
         self.ui.as_mut().ok_or_else(|| Refused("no D-Bus in the test jff".into()))
     }
@@ -352,15 +355,15 @@ impl TestJff {
         let socket = self.socket()?;
         let before = deaths();
         let tmp = dir().join("tmp");
-        let number = (1..).find(|n| !tmp.join(format!("run-{n}.sh")).exists()).unwrap_or(0);
-        let name = format!("run-{number}");
-        let code = tmp.join(format!("{name}.exit"));
-        fs::write(tmp.join(format!("{name}.sh")), format!("{command}\n"))?;
+        self.runs += 1;
+        let name = format!("run-{}", self.runs);
+        inside::create(&tmp, &format!("{name}.sh"))?
+            .write_all(format!("{command}\n").as_bytes())?;
         let line = format!("sh /tmp/{name}.sh >/tmp/{name}.log 2>&1; echo $? >/tmp/{name}.exit");
         jff::ask(&socket, &format!("spawn-sh {line}"))?;
         let end = Instant::now() + Duration::from_secs_f64(wait.clamp(0.0, 50.0));
         let ended = || {
-            let code = fs::read_to_string(&code).ok()?;
+            let code = inside::text(&tmp, &format!("{name}.exit"));
             (!code.trim().is_empty()).then(|| code.trim().to_string())
         };
         while ended().is_none() && Instant::now() < end {
@@ -394,18 +397,15 @@ impl TestJff {
         let socket = self.socket()?;
         if let Some(id) = window {
             let reply = jff::ask(&socket, &format!("window-thumbnail {id} 1600 1200 own"))?;
-            let run = dir().join("run").canonicalize()?;
+            let run = dir().join("run");
             let path = Path::new(reply["path"].as_str().unwrap_or_default());
-            let path = run.join(path.strip_prefix("/run/test")?).canonicalize()?;
-            if !path.starts_with(&run) {
-                refuse!("the picture is not where it should be");
-            }
-            return Ok(fs::read(path)?);
+            return inside::read(&run, path.strip_prefix("/run/test")?);
         }
         // Not with grim: a jff in a window says its screen is upside down, and grim turns it.
+        let home = dir().join("tmp/home");
         let pictures = || {
             let mut found = Vec::new();
-            png_files(&dir().join("tmp/home"), &mut found);
+            png_files(&home, &mut found);
             found
         };
         let before = pictures();
@@ -413,7 +413,7 @@ impl TestJff {
         let end = Instant::now() + Duration::from_secs(8);
         while Instant::now() < end {
             for path in pictures().into_iter().filter(|path| !before.contains(path)) {
-                let picture = fs::read(path)?;
+                let picture = inside::read(&home, path.strip_prefix(&home)?)?;
                 if picture.ends_with(b"IEND\xaeB`\x82") {
                     return Ok(picture);
                 }
