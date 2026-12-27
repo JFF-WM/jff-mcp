@@ -1,0 +1,433 @@
+//! The test jff: a window with a second jff in a bubblewrap sandbox.
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use crate::logs::{self, Want};
+use crate::{folder, jff, refuse, run, Refused, Result};
+
+/// Each start of the test jff uses up one connection to the jff around it.
+const STARTS: usize = 12;
+
+/// Requests whose answer is worth reading.
+const READS: &[&str] = &[
+    "windows",
+    "status",
+    "focused",
+    "window-info",
+    "outputs",
+    "workspaces",
+    "containers",
+    "stats",
+    "layer-all",
+    "cursor-position",
+    "hwga",
+    "zoom",
+    "theme",
+    "hotkeys",
+];
+
+fn cache() -> PathBuf {
+    folder("XDG_CACHE_HOME", ".cache").join("jff-mcp")
+}
+
+/// The sandbox has its `tmp` as /tmp and its `run` as /run/test.
+fn dir() -> PathBuf {
+    cache().join("test")
+}
+
+fn built() -> PathBuf {
+    cache().join("target/release")
+}
+
+fn build_log() -> PathBuf {
+    cache().join("build.log")
+}
+
+/// Where the source of jff is, for who works on it.
+pub fn source() -> Option<PathBuf> {
+    let path = folder("JFF_SOURCE", "Git/jff");
+    path.join("Cargo.toml").is_file().then_some(path)
+}
+
+/// A bubblewrap with the system's programs and nothing else.
+fn sandbox() -> Result<Command> {
+    if !run::exists("bwrap") {
+        refuse!("bubblewrap is needed: install the package `bubblewrap`");
+    }
+    let mut bwrap = Command::new("bwrap");
+    bwrap.args(["--unshare-all", "--die-with-parent", "--new-session", "--clearenv"]);
+    bwrap.args(["--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc"]);
+    for name in ["/bin", "/sbin", "/lib", "/lib32", "/lib64"] {
+        if let Ok(to) = fs::read_link(name) {
+            bwrap.arg("--symlink").arg(to).arg(name);
+        } else if Path::new(name).is_dir() {
+            bwrap.args(["--ro-bind", name, name]);
+        }
+    }
+    bwrap.args(["--ro-bind-try", "/opt", "/opt", "--proc", "/proc", "--dev", "/dev"]);
+    bwrap.args(["--tmpfs", "/run", "--tmpfs", "/tmp"]);
+    Ok(bwrap)
+}
+
+fn set_env(bwrap: &mut Command, vars: &[(&str, &str)]) {
+    for (name, value) in vars {
+        bwrap.args(["--setenv", name, value]);
+    }
+}
+
+/// How often the test jff ended, it is started again after a crash.
+fn deaths() -> usize {
+    let log = fs::read(dir().join("tmp/jff.log")).unwrap_or_default();
+    String::from_utf8_lossy(&log).matches("== jff ended").count()
+}
+
+fn png_files(folder: &Path, found: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => png_files(&entry.path(), found),
+            Ok(kind) if kind.is_file() && entry.path().extension().is_some_and(|e| e == "png") => {
+                found.push(entry.path());
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct TestJff {
+    test: Option<Child>,
+    build: Option<Child>,
+}
+
+impl Drop for TestJff {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl TestJff {
+    fn is_up(&mut self) -> bool {
+        self.test.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+    }
+
+    fn socket(&mut self) -> Result<PathBuf> {
+        if !self.is_up() {
+            refuse!("the test jff is not running, use jff_test_start");
+        }
+        let sockets = jff::sockets(&dir().join("run"));
+        let found = sockets.into_iter().find(|path| jff::answers(path));
+        found.ok_or_else(|| Refused("the test jff does not answer, see jff_test_log".into()))
+    }
+
+    fn wait_for_it(&mut self) -> Result<()> {
+        let end = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < end && self.is_up() {
+            if self.socket().is_ok() {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(200));
+        }
+        let log = logs::tail(&dir().join("tmp/jff.log"), &Want::last(30));
+        let sandbox = logs::tail(&dir().join("sandbox.log"), &Want::last(20));
+        refuse!("the test jff did not start:\n{log}\n{sandbox}");
+    }
+
+    pub fn start(&mut self, build: Option<&str>, config: &str) -> Result<String> {
+        let fix = match build.unwrap_or("installed") {
+            "installed" => false,
+            "fix" => true,
+            _ => refuse!("build is `installed` or `fix`"),
+        };
+        if fix && !built().join("jff").is_file() {
+            refuse!("nothing is built yet, use jff_test_build");
+        }
+        let outside = jff::runtime_dir().join(jff::display(&jff::find()?));
+        let mut bwrap = sandbox()?;
+        self.stop();
+        let dir = dir();
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tmp/home/.config/jff"))?;
+        fs::write(dir.join("tmp/home/.config/jff/config.kdl"), config)?;
+        fs::DirBuilder::new().mode(0o700).create(dir.join("run"))?;
+
+        bwrap.arg("--bind").arg(dir.join("tmp")).arg("/tmp");
+        bwrap.arg("--bind").arg(dir.join("run")).arg("/run/test");
+        bwrap.arg("--ro-bind").arg(std::env::current_exe()?).arg("/run/jff-mcp");
+        bwrap.args(["--ro-bind", "/sys", "/sys"]);
+        bwrap.args(["--ro-bind-try", "/var/cache/fontconfig", "/var/cache/fontconfig"]);
+        let devices = fs::read_dir("/dev")?.flatten().map(|entry| entry.path());
+        let nvidia = devices.filter(|path| path.to_string_lossy().starts_with("/dev/nvidia"));
+        for device in nvidia.chain([PathBuf::from("/dev/dri")]) {
+            bwrap.arg("--dev-bind-try").arg(&device).arg(&device);
+        }
+        let mut path = "/usr/local/bin:/usr/bin:/bin".to_string();
+        if fix {
+            for name in ["jff", "jff-keep"] {
+                bwrap.arg("--ro-bind").arg(built().join(name)).arg(format!("/run/fix/{name}"));
+            }
+            path = format!("/run/fix:{path}");
+        }
+        let lang = std::env::var("LANG").unwrap_or_else(|_| "C.UTF-8".into());
+        set_env(
+            &mut bwrap,
+            &[
+                ("PATH", &path),
+                ("HOME", "/tmp/home"),
+                ("XDG_RUNTIME_DIR", "/run/test"),
+                ("LANG", &lang),
+                ("USER", "test"),
+            ],
+        );
+        // Only connections go in, not the socket.
+        let connect = |_| UnixStream::connect(&outside);
+        let streams = (0..STARTS).map(connect).collect::<Result<Vec<_>, _>>()?;
+        bwrap.args(["/run/jff-mcp", "supervise"]);
+        for stream in &streams {
+            // SAFETY: the descriptor is open as long as `streams`, and only its flags change.
+            unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_SETFD, 0) };
+            bwrap.arg(stream.as_raw_fd().to_string());
+        }
+        let log = File::create(dir.join("sandbox.log"))?;
+        bwrap.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+        self.test = Some(bwrap.spawn()?);
+        drop(streams);
+        self.wait_for_it()?;
+        Ok(format!("The test jff ({}) is up.", if fix { "fix" } else { "installed" }))
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(mut child) = self.test.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// As a crash would.
+    pub fn kill(&mut self) -> Result<String> {
+        self.socket()?;
+        let before = deaths();
+        File::create(dir().join("tmp/order"))?;
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if deaths() > before {
+                self.wait_for_it()?;
+                return Ok("The test jff was killed and is up again.".into());
+            }
+            sleep(Duration::from_millis(100));
+        }
+        refuse!("the test jff did not end");
+    }
+
+    pub fn steps(&mut self, steps: &[&str]) -> Result<String> {
+        let mut out = Vec::new();
+        let mut left = 30_000;
+        for step in steps.iter().map(|step| step.trim()) {
+            if step.contains('\n') {
+                refuse!("one request a step");
+            }
+            let words: Vec<_> = step.split_whitespace().collect();
+            if let ["wait", time] = words[..] {
+                let Ok(time) = time.parse::<u64>() else {
+                    refuse!("wait needs a number of milliseconds");
+                };
+                sleep(Duration::from_millis(time.min(left)));
+                left -= time.min(left);
+                continue;
+            }
+            let reply = self.socket().and_then(|socket| jff::talk(&socket, step));
+            match reply {
+                Ok(reply) => {
+                    let read = words.first().is_some_and(|word| READS.contains(word));
+                    if read || !reply.contains("\"ok\":true") {
+                        out.push(format!("{step}\n  {}", jff::brief(&reply)));
+                    }
+                }
+                Err(err) => {
+                    out.push(format!("{step}\n  stopped here: {}", err.0));
+                    break;
+                }
+            }
+        }
+        Ok(if out.is_empty() { "All done.".into() } else { out.join("\n") })
+    }
+
+    pub fn run(&mut self, command: &str, wait: f64) -> Result<String> {
+        let socket = self.socket()?;
+        let before = deaths();
+        let tmp = dir().join("tmp");
+        let number = (1..).find(|n| !tmp.join(format!("run-{n}.sh")).exists()).unwrap_or(0);
+        let name = format!("run-{number}");
+        let code = tmp.join(format!("{name}.exit"));
+        fs::write(tmp.join(format!("{name}.sh")), format!("{command}\n"))?;
+        let line = format!("sh /tmp/{name}.sh >/tmp/{name}.log 2>&1; echo $? >/tmp/{name}.exit");
+        jff::ask(&socket, &format!("spawn-sh {line}"))?;
+        let end = Instant::now() + Duration::from_secs_f64(wait.clamp(0.0, 50.0));
+        let ended = || {
+            let code = fs::read_to_string(&code).ok()?;
+            (!code.trim().is_empty()).then(|| code.trim().to_string())
+        };
+        while ended().is_none() && Instant::now() < end {
+            sleep(Duration::from_millis(100));
+        }
+        let state = ended().map_or("still running".into(), |code| format!("exit {code}"));
+        let log = logs::tail(&tmp.join(format!("{name}.log")), &Want::last(25));
+        let mut out = format!("{name}: {state}\n{log}");
+        if deaths() > before {
+            out += "\n\nTHE TEST JFF CRASHED";
+            for word in ["panic", "== jff ended"] {
+                let want = Want { contains: Some(word), lines: 8, full: false };
+                out += &format!("\n{}", logs::tail(&tmp.join("jff.log"), &want));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn log(&self, name: &str, want: &Want) -> Result<String> {
+        let number = name.strip_prefix("run-").unwrap_or_default();
+        let run = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+        let path = match name {
+            "build" => build_log(),
+            _ if run || name == "jff" => dir().join(format!("tmp/{name}.log")),
+            _ => refuse!("name is jff, build or run-N"),
+        };
+        Ok(logs::tail(&path, want))
+    }
+
+    pub fn screenshot(&mut self, window: Option<u64>) -> Result<Vec<u8>> {
+        let socket = self.socket()?;
+        if let Some(id) = window {
+            let reply = jff::ask(&socket, &format!("window-thumbnail {id} 1600 1200 own"))?;
+            let run = dir().join("run").canonicalize()?;
+            let path = Path::new(reply["path"].as_str().unwrap_or_default());
+            let path = run.join(path.strip_prefix("/run/test")?).canonicalize()?;
+            if !path.starts_with(&run) {
+                refuse!("the picture is not where it should be");
+            }
+            return Ok(fs::read(path)?);
+        }
+        // Not with grim: a jff in a window says its screen is upside down, and grim turns it.
+        let pictures = || {
+            let mut found = Vec::new();
+            png_files(&dir().join("tmp/home"), &mut found);
+            found
+        };
+        let before = pictures();
+        jff::ask(&socket, "screenshot-fullscreen")?;
+        let end = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < end {
+            for path in pictures().into_iter().filter(|path| !before.contains(path)) {
+                let picture = fs::read(path)?;
+                if picture.ends_with(b"IEND\xaeB`\x82") {
+                    return Ok(picture);
+                }
+            }
+            sleep(Duration::from_millis(100));
+        }
+        refuse!("the test jff saved no picture");
+    }
+
+    pub fn build(&mut self) -> Result<String> {
+        if let Some(None) = self.build.as_mut().map(|child| child.try_wait().ok().flatten()) {
+            return Ok(self.build_status());
+        }
+        let Some(source) = source() else {
+            refuse!("no jff source in ~/Git/jff or $JFF_SOURCE");
+        };
+        fs::create_dir_all(cache().join("target"))?;
+        let mut bwrap = sandbox()?;
+        bwrap.arg("--ro-bind").arg(source).args(["/run/src", "--chdir", "/run/src"]);
+        bwrap.arg("--bind").arg(cache().join("target")).arg("/run/target");
+        bwrap.args(["--dir", "/run/cargo"]);
+        // Only what a build reads: ~/.cargo can hold a login too.
+        let cargo = folder("CARGO_HOME", ".cargo");
+        for name in ["registry", "git", "bin"] {
+            bwrap.arg("--ro-bind-try").arg(cargo.join(name)).arg(format!("/run/cargo/{name}"));
+        }
+        bwrap.arg("--ro-bind-try").arg(folder("RUSTUP_HOME", ".rustup")).arg("/run/rustup");
+        set_env(
+            &mut bwrap,
+            &[
+                ("PATH", "/run/cargo/bin:/usr/local/bin:/usr/bin:/bin"),
+                ("HOME", "/tmp"),
+                ("CARGO_HOME", "/run/cargo"),
+                ("RUSTUP_HOME", "/run/rustup"),
+                ("CARGO_TARGET_DIR", "/run/target"),
+                ("CARGO_TERM_COLOR", "never"),
+            ],
+        );
+        bwrap.args(["nice", "-n", "19", "cargo", "build"]);
+        bwrap.args(["--release", "--locked", "--offline", "--bins"]);
+        let log = File::create(build_log())?;
+        bwrap.stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
+        let child = self.build.insert(bwrap.spawn()?);
+        if run::wait(child, Duration::from_secs(40)).is_none() {
+            return Ok("Building, ask jff_test_build_status.".into());
+        }
+        Ok(self.build_status())
+    }
+
+    pub fn build_status(&mut self) -> String {
+        let Some(child) = &mut self.build else {
+            return "No build since this MCP server started.".into();
+        };
+        let (state, lines) = match child.try_wait() {
+            Ok(None) => ("Still building.", 5),
+            Ok(Some(status)) if status.success() => ("Built.", 5),
+            _ => ("The build failed.", 60),
+        };
+        format!("{state}\n{}", logs::tail(&build_log(), &Want::last(lines)))
+    }
+}
+
+/// In the sandbox: runs jff, and again after it was killed.
+pub fn supervise(fds: &[&str]) -> Result<()> {
+    let order = Path::new("/tmp/order");
+    let fds = fds.iter().map(|fd| fd.parse()).collect::<Result<Vec<RawFd>, _>>()?;
+    for &fd in &fds {
+        // SAFETY: they came in open and are nobody's here. Only the next jff gets its own.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    for fd in fds {
+        // SAFETY: as above, each one is taken once.
+        let connection = unsafe { OwnedFd::from_raw_fd(fd) };
+        let mut log = File::options().create(true).append(true).open("/tmp/jff.log")?;
+        // SAFETY: the descriptor is open, and only its flags change.
+        unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+        let mut child = Command::new("jff")
+            .env("WAYLAND_DISPLAY", "outside")
+            .env("WAYLAND_SOCKET", fd.to_string())
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log.try_clone()?)
+            .spawn()?;
+        drop(connection);
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if order.exists() {
+                fs::remove_file(order)?;
+                child.kill()?;
+            }
+            sleep(Duration::from_millis(50));
+        };
+        writeln!(log, "== jff ended: {status}")?;
+        if status.code().is_some() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Programs some tools need that are not installed.
+pub fn needs() -> Vec<&'static str> {
+    ["bwrap", "grim", "notify-send"].into_iter().filter(|name| !run::exists(name)).collect()
+}
