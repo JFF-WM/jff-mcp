@@ -11,6 +11,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use crate::logs::{self, Want};
+use crate::ui::{self, Ui};
 use crate::{folder, jff, refuse, run, Refused, Result};
 
 /// Each start of the test jff uses up one connection to the jff around it.
@@ -89,6 +90,36 @@ fn deaths() -> usize {
     String::from_utf8_lossy(&log).matches("== jff ended").count()
 }
 
+/// The D-Bus of the sandbox, only with what apps need to tell what is on their windows.
+fn write_bus_config(tmp: &Path) -> Result<()> {
+    const LAUNCHERS: [&str; 3] = [
+        "/usr/lib/at-spi-bus-launcher",
+        "/usr/libexec/at-spi-bus-launcher",
+        "/usr/lib/at-spi2-core/at-spi-bus-launcher",
+    ];
+    fs::create_dir_all(tmp.join("bus/services"))?;
+    if let Some(launcher) = LAUNCHERS.iter().find(|path| Path::new(path).is_file()) {
+        let service = format!(
+            "[D-BUS Service]\nName=org.a11y.Bus\nExec={launcher} --a11y=1 --screen-reader=1\n"
+        );
+        fs::write(tmp.join("bus/services/org.a11y.Bus.service"), service)?;
+    }
+    let config = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path=/run/test/bus</listen>
+  <servicedir>/tmp/bus/services</servicedir>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#;
+    Ok(fs::write(tmp.join("bus/config"), config)?)
+}
+
 fn png_files(folder: &Path, found: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
         match entry.file_type() {
@@ -105,6 +136,7 @@ fn png_files(folder: &Path, found: &mut Vec<PathBuf>) {
 pub struct TestJff {
     test: Option<Child>,
     build: Option<Child>,
+    ui: Option<Ui>,
 }
 
 impl Drop for TestJff {
@@ -157,6 +189,7 @@ impl TestJff {
         fs::create_dir_all(dir.join("tmp/home/.config/jff"))?;
         fs::write(dir.join("tmp/home/.config/jff/config.kdl"), config)?;
         fs::DirBuilder::new().mode(0o700).create(dir.join("run"))?;
+        write_bus_config(&dir.join("tmp"))?;
 
         bwrap.arg("--bind").arg(dir.join("tmp")).arg("/tmp");
         bwrap.arg("--bind").arg(dir.join("run")).arg("/run/test");
@@ -184,6 +217,11 @@ impl TestJff {
                 ("XDG_RUNTIME_DIR", "/run/test"),
                 ("LANG", &lang),
                 ("USER", "test"),
+                ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/test/bus"),
+                // Firefox, Chromium and Qt only tell what is on their windows when asked to
+                ("GNOME_ACCESSIBILITY", "1"),
+                ("ACCESSIBILITY_ENABLED", "1"),
+                ("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1"),
             ],
         );
         // Only connections go in, not the socket.
@@ -204,6 +242,7 @@ impl TestJff {
     }
 
     pub fn stop(&mut self) {
+        self.ui = None;
         if let Some(mut child) = self.test.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -226,6 +265,44 @@ impl TestJff {
         refuse!("the test jff did not end");
     }
 
+    fn ui(&mut self) -> Result<&mut Ui> {
+        if self.ui.is_none() {
+            self.ui = Some(Ui::connect(&dir().join("run").canonicalize()?)?);
+        }
+        self.ui.as_mut().ok_or_else(|| Refused("no D-Bus in the test jff".into()))
+    }
+
+    /// The steps that go by what is on the windows. None for one that is a request to jff.
+    fn step_by_name(&mut self, step: &str) -> Result<Option<String>> {
+        let (word, rest) = step.split_once(' ').unwrap_or((step, ""));
+        let rest = rest.trim();
+        if !["look", "press", "fill", "type"].contains(&word) {
+            return Ok(None);
+        }
+        let socket = self.socket()?;
+        if word == "type" {
+            ui::type_text(&socket, rest)?;
+            return Ok(Some(String::new()));
+        }
+        let ui = self.ui()?;
+        if word == "look" {
+            let Ok(window) = (if rest.is_empty() { Ok(None) } else { rest.parse().map(Some) })
+            else {
+                refuse!("look takes a window id or nothing");
+            };
+            return Ok(Some(ui.look(&socket, window)?));
+        }
+        let (what, text) = split_name(rest);
+        match word {
+            _ if what.is_empty() => refuse!("{word} needs a number or a name"),
+            "press" => ui.press(&socket, if rest.starts_with('"') { what } else { rest })?,
+            _ => ui.fill(&socket, what, text)?,
+        }
+        // the app does something about it now
+        sleep(Duration::from_millis(100));
+        Ok(Some(String::new()))
+    }
+
     pub fn steps(&mut self, steps: &[&str]) -> Result<String> {
         let mut out = Vec::new();
         let mut left = 30_000;
@@ -241,6 +318,17 @@ impl TestJff {
                 sleep(Duration::from_millis(time.min(left)));
                 left -= time.min(left);
                 continue;
+            }
+            match self.step_by_name(step) {
+                Ok(None) => {}
+                Ok(Some(said)) => {
+                    out.extend((!said.is_empty()).then(|| format!("{step}\n{said}")));
+                    continue;
+                }
+                Err(err) => {
+                    out.push(format!("{step}\n  stopped here: {}", err.0));
+                    break;
+                }
             }
             let reply = self.socket().and_then(|socket| jff::talk(&socket, step));
             match reply {
@@ -387,9 +475,26 @@ impl TestJff {
     }
 }
 
+/// `"Full name" text` or `3 text`.
+fn split_name(rest: &str) -> (&str, &str) {
+    if let Some((name, text)) = rest.strip_prefix('"').and_then(|rest| rest.split_once('"')) {
+        return (name, text.trim_start());
+    }
+    let (name, text) = rest.split_once(' ').unwrap_or((rest, ""));
+    (name, text.trim_start())
+}
+
 /// In the sandbox: runs jff, and again after it was killed.
 pub fn supervise(fds: &[&str]) -> Result<()> {
     let order = Path::new("/tmp/order");
+    // jff and the apps do without it when it is not installed
+    let bus = Command::new("dbus-daemon")
+        .args(["--config-file=/tmp/bus/config", "--nofork", "--nopidfile"])
+        .stdin(Stdio::null())
+        .spawn();
+    if let Err(err) = bus {
+        eprintln!("no D-Bus: {err}");
+    }
     let fds = fds.iter().map(|fd| fd.parse()).collect::<Result<Vec<RawFd>, _>>()?;
     for &fd in &fds {
         // SAFETY: they came in open and are nobody's here. Only the next jff gets its own.
@@ -430,4 +535,16 @@ pub fn supervise(fds: &[&str]) -> Result<()> {
 /// Programs some tools need that are not installed.
 pub fn needs() -> Vec<&'static str> {
     ["bwrap", "grim", "notify-send"].into_iter().filter(|name| !run::exists(name)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_name;
+
+    #[test]
+    fn a_name_can_have_spaces() {
+        assert_eq!(split_name("\"Full name\" Ana Lima"), ("Full name", "Ana Lima"));
+        assert_eq!(split_name("3 \"quoted\""), ("3", "\"quoted\""));
+        assert_eq!(split_name("City"), ("City", ""));
+    }
 }

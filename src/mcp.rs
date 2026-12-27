@@ -159,9 +159,14 @@ fn tools() -> Vec<Value> {
         tool(
             "jff_test_do",
             "Control the test jff",
-            "Send `jff msg` requests to the test jff, in order: `move-cursor 100 200`, `click \
-             left`, `type-key ctrl+t`, `windows`, `maximize 1` and so on. `wait 500` pauses, in \
-             milliseconds. Only reads and errors are in the answer.",
+            "Use the apps in the test jff, step by step. `look` lists what is on the windows (`look \
+             3` on one), what can be used has a number. `press 4` or `press \"Save\"` clicks it, \
+             `fill 5 some text` or `fill \"Full name\" some text` replaces what is in a field, \
+             `type some text` types where the focus is. End with `look` to see what came of it, it \
+             waits until nothing changes. A step can also be a `jff msg` request: `move-cursor 100 \
+             200`, `click left`, `scroll down 5`, `type-key ctrl+t`, `windows`, `maximize 1` and so \
+             on. `wait 500` pauses, in milliseconds. Only what was read and errors are in the \
+             answer. Start Chrome and other Chromium apps with `--force-renderer-accessibility`, or they tell nothing about themselves. For what does not, such as games, use jff_test_screenshot.",
             json!({
                 "steps": {"type": "array", "items": {"type": "string"}, "maxItems": 200},
             }),

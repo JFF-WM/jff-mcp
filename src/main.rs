@@ -10,6 +10,7 @@ mod picture;
 mod run;
 mod setup;
 mod test_jff;
+mod ui;
 mod wayland;
 
 use std::path::PathBuf;
