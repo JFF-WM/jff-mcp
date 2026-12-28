@@ -201,7 +201,10 @@ impl TestJff {
 
         bwrap.arg("--bind").arg(dir.join("tmp")).arg("/tmp");
         bwrap.arg("--bind").arg(dir.join("run")).arg("/run/test");
-        bwrap.arg("--ro-bind").arg(std::env::current_exe()?).arg("/run/jff-mcp");
+        // a copy, as the file this runs from is gone after an update
+        let program = dir.join("jff-mcp");
+        fs::copy("/proc/self/exe", &program)?;
+        bwrap.arg("--ro-bind").arg(program).arg("/run/jff-mcp");
         bwrap.arg("--ro-bind").arg(dir.join("config.kdl")).arg("/run/config.kdl");
         bwrap.args(["--ro-bind", "/sys", "/sys"]);
         bwrap.args(["--ro-bind-try", "/var/cache/fontconfig", "/var/cache/fontconfig"]);
