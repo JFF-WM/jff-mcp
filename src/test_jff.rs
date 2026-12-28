@@ -339,11 +339,13 @@ impl TestJff {
         }
         let ui = self.ui()?;
         if word == "look" {
-            let Ok(window) = (if rest.is_empty() { Ok(None) } else { rest.parse().map(Some) })
-            else {
-                refuse!("look takes a window id or nothing");
+            let Ok(window) = (match rest {
+                "" | "all" => Ok(None),
+                id => id.parse().map(Some),
+            }) else {
+                refuse!("look takes a window id, all or nothing");
             };
-            return Ok(Some(ui.look(&socket, window)?));
+            return Ok(Some(ui.look(&socket, window, rest == "all")?));
         }
         let (what, text) = split_name(rest);
         match word {

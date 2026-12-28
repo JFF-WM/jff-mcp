@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -71,6 +71,9 @@ const PASSWORD: u32 = 40;
 const COMBO_BOX: u32 = 11;
 const MENU: u32 = 33;
 const DOCUMENTS: [u32; 2] = [82, 95];
+const WEB_PAGE: u32 = 95;
+/// Alert, dialog, menu, popup menu, window, notification: they come over a page.
+const OVER: [u32; 6] = [2, 16, 33, 41, 69, 101];
 
 type Id = (String, OwnedObjectPath);
 
@@ -94,6 +97,8 @@ struct Element {
     place: Place,
     /// It is in a popup of GTK 4, which does not say where that is.
     adrift: bool,
+    /// It is of the browser, not of the page in it.
+    bar: bool,
 }
 
 /// A line of the answer: something to use, or only words.
@@ -102,8 +107,18 @@ enum Line {
     /// And whether it told nothing.
     Window(u64, String, bool),
     Use(Element),
-    Words(String),
+    /// And whether they are of the browser.
+    Words(String, bool),
 }
+
+impl Line {
+    fn in_bar(&self) -> bool {
+        matches!(self, Line::Use(Element { bar: true, .. }) | Line::Words(_, true))
+    }
+}
+
+/// What a line was given as, with its number.
+type Said = (Option<usize>, String);
 
 /// Where a walk is.
 struct On<'a> {
@@ -111,13 +126,25 @@ struct On<'a> {
     shift: (i32, i32),
     count: &'a AtomicUsize,
     gtk4: bool,
+    /// There is a web page in it.
+    page: &'a AtomicBool,
 }
 
-/// The apps of one test jff. The numbers of the last [`Ui::look`] stay good until the next one.
+/// What a walk is in.
+#[derive(Clone, Copy)]
+struct Within {
+    popup: bool,
+    bar: bool,
+}
+
+/// The apps of one test jff. What can be used keeps its number.
 pub struct Ui {
     bus: zbus::Connection,
-    found: Vec<Element>,
+    found: Vec<(usize, Element)>,
+    numbers: HashMap<Id, usize>,
     silent: HashSet<u64>,
+    /// What the last look at each window gave.
+    seen: HashMap<u64, Vec<Said>>,
 }
 
 fn cut(text: &str, most: usize) -> String {
@@ -210,7 +237,13 @@ impl Ui {
             .method_timeout(Duration::from_millis(1500))
             .build()?
             .into_inner();
-        Ok(Self { bus, found: Vec::new(), silent: HashSet::new() })
+        Ok(Self {
+            bus,
+            found: Vec::new(),
+            numbers: HashMap::new(),
+            silent: HashSet::new(),
+            seen: HashMap::new(),
+        })
     }
 
     async fn call<A, R>(&self, id: &Id, interface: &str, method: &str, args: &A) -> Result<R>
@@ -297,12 +330,28 @@ impl Ui {
         })
     }
 
+    /// What is picked in a list or in the list of a combo box.
+    async fn selected(&self, id: &Id) -> Option<String> {
+        const SELECTION: &str = "org.a11y.atspi.Selection";
+        let first = self.children(id).await.into_iter().next();
+        for list in [Some(id.clone()), first].into_iter().flatten() {
+            let item = self.call::<_, Id>(&list, SELECTION, "GetSelectedChild", &0).await;
+            if let Ok(item) = item {
+                let name = self.name(&item).await;
+                if !name.is_empty() {
+                    return Some(name);
+                }
+            }
+        }
+        None
+    }
+
     async fn element(
         &self,
         id: &Id,
         role: u32,
         states: u64,
-        adrift: bool,
+        within: Within,
         on: &On<'_>,
     ) -> Option<Element> {
         let field = states & EDITABLE_STATE != 0;
@@ -319,6 +368,7 @@ impl Ui {
         let value = match role {
             PASSWORD => Some(String::new()),
             _ if field => Some(self.text(id).await.unwrap_or_default()),
+            COMBO_BOX => self.selected(id).await.filter(|selected| *selected != name),
             _ => None,
         };
         let role = match role {
@@ -333,11 +383,12 @@ impl Ui {
             value,
             states,
             place,
-            adrift,
+            adrift: within.popup,
+            bar: within.bar,
         })
     }
 
-    fn walk<'a>(&'a self, id: &'a Id, popup: bool, on: &'a On<'a>) -> BoxFuture<'a, Vec<Line>> {
+    fn walk<'a>(&'a self, id: &'a Id, within: Within, on: &'a On<'a>) -> BoxFuture<'a, Vec<Line>> {
         Box::pin(async move {
             if on.count.fetch_add(1, Ordering::Relaxed) > TOO_MANY {
                 return Vec::new();
@@ -348,11 +399,16 @@ impl Ui {
                 return Vec::new();
             }
             let role = role.unwrap_or(0);
+            let mut within = within;
+            if role == WEB_PAGE {
+                on.page.store(true, Ordering::Relaxed);
+            }
+            within.bar &= role != WEB_PAGE && !OVER.contains(&role);
             let field = states & EDITABLE_STATE != 0 && !DOCUMENTS.contains(&role);
             let mut out = Vec::new();
             let mut deeper = true;
             if field || used(role).is_some() {
-                out.extend(self.element(id, role, states, popup, on).await.map(Line::Use));
+                out.extend(self.element(id, role, states, within, on).await.map(Line::Use));
                 // GTK 4 has a button of the same name in a combo box
                 let open = states & EXPANDED != 0;
                 let inside = used(role).is_some_and(|used| used.1) && role != COMBO_BOX;
@@ -364,12 +420,12 @@ impl Ui {
                     words = self.text(id).await.unwrap_or_default().replace('\u{fffc}', "");
                 }
                 let words = cut(&words, WORDS);
-                out.extend((!words.is_empty()).then_some(Line::Words(words)));
+                out.extend((!words.is_empty()).then_some(Line::Words(words, within.bar)));
             }
             if deeper {
-                let popup = popup || on.gtk4 && (states & EXPANDED != 0 || role == MENU);
+                within.popup |= on.gtk4 && (states & EXPANDED != 0 || role == MENU);
                 let inside =
-                    join_all(children.iter().map(|child| self.walk(child, popup, on))).await;
+                    join_all(children.iter().map(|child| self.walk(child, within, on))).await;
                 out.extend(inside.into_iter().flatten());
             }
             out
@@ -419,8 +475,22 @@ impl Ui {
                 (side, (size("height") - place.height - side).max(0))
             });
             let count = AtomicUsize::new(0);
-            let on = On { window: id, shift, count: &count, gtk4 };
-            out.push((id, self.walk(&frame, false, &on).await));
+            let page = AtomicBool::new(false);
+            let on = On { window: id, shift, count: &count, gtk4, page: &page };
+            let mut lines = Vec::new();
+            // a window may itself be of a kind that comes over a page
+            for child in self.children(&frame).await {
+                lines.extend(self.walk(&child, Within { popup: false, bar: true }, &on).await);
+            }
+            if !page.into_inner() {
+                for line in &mut lines {
+                    match line {
+                        Line::Use(Element { bar, .. }) | Line::Words(_, bar) => *bar = false,
+                        Line::Window(..) => {}
+                    }
+                }
+            }
+            out.push((id, lines));
         }
         out
     }
@@ -450,17 +520,25 @@ impl Ui {
         Ok(out)
     }
 
-    /// Gives what can be used its numbers.
+    /// Gives what can be used its numbers, first the page and then the bars around it.
     fn count(&mut self, lines: &[Line]) {
-        let used = lines.iter().filter_map(|line| match line {
-            Line::Use(element) => Some(element.clone()),
-            _ => None,
-        });
-        self.found = used.collect();
+        let used = |bar: bool| {
+            lines.iter().filter_map(move |line| match line {
+                Line::Use(element) if element.bar == bar => Some(element.clone()),
+                _ => None,
+            })
+        };
+        let used: Vec<_> = used(false).chain(used(true)).collect();
+        for element in &used {
+            let next = self.numbers.len() + 1;
+            self.numbers.entry(element.id.clone()).or_insert(next);
+        }
+        self.found = used.into_iter().map(|e| (self.numbers[&e.id], e)).collect();
     }
 
-    /// Everything there is to use, each with its number, once it stopped changing.
-    pub fn look(&mut self, socket: &Path, only: Option<u64>) -> Result<String> {
+    /// What there is to use, each with its number, once it stopped changing. Of a window that was
+    /// looked at before only what is new, unless `all` is wanted.
+    pub fn look(&mut self, socket: &Path, only: Option<u64>, all: bool) -> Result<String> {
         let start = Instant::now();
         let mut lines = self.once(socket, only)?;
         loop {
@@ -479,27 +557,60 @@ impl Ui {
         if lines.is_empty() {
             refuse!("{}", only.map_or("no window is open".into(), |id| format!("no window {id}")));
         }
-        self.count(&lines);
-        let mut number = 0;
-        let mut out = Vec::new();
-        for line in lines {
-            out.push(match line {
-                Line::Window(_, title, false) => title,
-                Line::Window(id, title, true) => {
-                    self.silent.insert(id);
-                    format!("{title}: tells nothing about itself, use jff_test_screenshot")
-                }
-                Line::Words(words) => format!("  {words:?}"),
-                Line::Use(element) => {
-                    number += 1;
-                    format!("  {number} {}", element.says())
-                }
-            });
+        if only.is_none() {
+            let there =
+                |id: &u64| lines.iter().any(|l| matches!(l, Line::Window(w, ..) if w == id));
+            self.seen.retain(|id, _| there(id));
         }
-        let more = out.len().saturating_sub(LINES);
-        out.truncate(LINES);
-        if more > 0 {
-            out.push(format!("  and {more} more, look at one window: `look ID`"));
+        self.count(&lines);
+        let mut out = Vec::new();
+        for part in lines.chunk_by(|_, next| !matches!(next, Line::Window(..))) {
+            let [Line::Window(id, title, silent), rest @ ..] = part else {
+                continue;
+            };
+            if *silent {
+                self.silent.insert(*id);
+                out.push(format!("{title}: tells nothing about itself, use jff_test_screenshot"));
+                continue;
+            }
+            // where a browser is stays of interest
+            let shown = |line: &&Line| match line {
+                Line::Use(element) => !element.bar || element.value.is_some(),
+                line => !line.in_bar(),
+            };
+            let said = |line: &Line| -> Option<Said> {
+                match line {
+                    Line::Use(e) => Some((self.numbers.get(&e.id).copied(), e.says())),
+                    Line::Words(words, _) => Some((None, format!("{words:?}"))),
+                    Line::Window(..) => None,
+                }
+            };
+            let mut now: Vec<Said> = rest.iter().filter(shown).filter_map(said).collect();
+            let hidden = rest.len() - now.len();
+            let mut give: Vec<Said> =
+                if all { rest.iter().filter_map(said).collect() } else { now.clone() };
+            now.truncate(LINES);
+            let news = self.seen.get(id).filter(|_| !all).and_then(|old| changes(old, &now));
+            self.seen.insert(*id, now);
+            match news {
+                Some(news) if news.is_empty() => out.push(format!("{title}: nothing changed")),
+                Some(news) => {
+                    out.push(title.clone());
+                    out.extend(news);
+                }
+                None => {
+                    let more = give.len().saturating_sub(LINES);
+                    give.truncate(LINES);
+                    out.push(title.clone());
+                    out.extend(give.iter().map(say));
+                    if more > 0 {
+                        out.push(format!("  and {more} more"));
+                    }
+                    if hidden > 0 && !all {
+                        out.push(format!("  and {hidden} in the bars of the browser: `look all`"));
+                    }
+                }
+            }
         }
         Ok(out.join("\n"))
     }
@@ -507,8 +618,8 @@ impl Ui {
     /// The element with this number, or with this name.
     fn pick(&mut self, socket: &Path, what: &str, field: bool) -> Result<Element> {
         if let Ok(number) = what.parse::<usize>() {
-            let Some(element) = number.checked_sub(1).and_then(|n| self.found.get(n)) else {
-                refuse!("no number {number}, `look` first");
+            let Some((_, element)) = self.found.iter().find(|(known, _)| *known == number) else {
+                refuse!("there is no {number} now, `look` again");
             };
             return Ok(element.clone());
         }
@@ -518,6 +629,9 @@ impl Ui {
             let lines = self.once(socket, None)?;
             self.count(&lines);
             let mut fits = named(&self.found, &wanted, field);
+            if fits.iter().any(|fit| !fit.1.bar) {
+                fits.retain(|fit| !fit.1.bar);
+            }
             if fits.len() > 1 {
                 let focused = jff::ask(socket, "focused")?["window"]["id"].as_u64();
                 let here = |fit: &&(usize, &Element)| Some(fit.1.window) == focused;
@@ -619,13 +733,60 @@ impl Ui {
 }
 
 /// Those with this name, or else those with it in their name, and their numbers.
-fn named<'a>(found: &'a [Element], wanted: &str, field: bool) -> Vec<(usize, &'a Element)> {
-    let all = || (1..).zip(found).filter(|(_, element)| !field || element.value.is_some());
+fn named<'a>(
+    found: &'a [(usize, Element)],
+    wanted: &str,
+    field: bool,
+) -> Vec<(usize, &'a Element)> {
+    let all = || found.iter().filter(|(_, e)| !field || e.value.is_some()).map(|(n, e)| (*n, e));
     let exact: Vec<_> = all().filter(|(_, e)| e.name.to_lowercase() == wanted).collect();
     if exact.is_empty() {
         return all().filter(|(_, e)| e.name.to_lowercase().contains(wanted)).collect();
     }
     exact
+}
+
+fn say((number, text): &Said) -> String {
+    match number {
+        Some(number) => format!("  {number} {text}"),
+        None => format!("  {text}"),
+    }
+}
+
+/// What is different, or nothing when so much is that all of it is clearer.
+fn changes(old: &[Said], now: &[Said]) -> Option<Vec<String>> {
+    let mut before: HashMap<&Said, usize> = HashMap::new();
+    for line in old {
+        *before.entry(line).or_default() += 1;
+    }
+    let mut out = Vec::new();
+    for line in now {
+        match before.get_mut(line) {
+            Some(left) if *left > 0 => *left -= 1,
+            _ => out.push(say(line)),
+        }
+    }
+    let there: HashSet<_> = now.iter().filter_map(|line| line.0).collect();
+    let mut gone = Vec::new();
+    for (line, _) in old.iter().map(|line| (line, before.get(line))).filter(|(_, l)| *l > Some(&0))
+    {
+        match line {
+            (Some(number), _) if there.contains(number) => {}
+            (Some(number), _) => gone.push(number.to_string()),
+            (None, words) => gone.push(words.clone()),
+        }
+    }
+    let same = now.len() - out.len();
+    if out.len() + gone.len() > same {
+        return None;
+    }
+    if !gone.is_empty() {
+        out.push(format!("  gone: {}", gone.join(", ")));
+    }
+    if !out.is_empty() && same > 0 {
+        out.push(format!("  the other {same} are as before"));
+    }
+    Some(out)
 }
 
 fn title(id: u64, window: &Value) -> String {
@@ -665,6 +826,7 @@ mod tests {
             states,
             place: Place { x: 0, y: 0, width: 1, height: 1 },
             adrift: false,
+            bar: false,
         }
     }
 
@@ -676,6 +838,7 @@ mod tests {
             element("field", "Name", Some(""), 0),
             element("checkbox", "Remember my name", None, 0),
         ];
+        let found: Vec<_> = (1..).zip(found).collect();
         let numbers = |wanted, field| -> Vec<usize> {
             named(&found, wanted, field).iter().map(|(number, _)| *number).collect()
         };
@@ -694,5 +857,16 @@ mod tests {
         );
         assert_eq!(element("field", "", Some("a\n b"), ENABLED).says(), "field = \"a b\"");
         assert_eq!(element("button", "Go", None, SHOWING).says(), "button \"Go\", disabled");
+    }
+
+    #[test]
+    fn a_second_look_tells_what_changed() {
+        let line = |number: usize, text: &str| ((number > 0).then_some(number), text.to_string());
+        let old = [line(0, "\"Hi\""), line(1, "a"), line(2, "b"), line(3, "c"), line(4, "d")];
+        assert!(changes(&old, &old).unwrap().is_empty());
+        let now = [line(0, "\"Hi\""), line(1, "a, focused"), line(3, "c"), line(4, "d")];
+        let rest = "  the other 3 are as before";
+        assert_eq!(changes(&old, &now).unwrap(), ["  1 a, focused", "  gone: 2", rest]);
+        assert!(changes(&old, &[line(7, "x"), line(8, "y")]).is_none());
     }
 }

@@ -71,6 +71,8 @@ look
 ```
 
 `look` lists what is on the windows, as apps tell it to screen readers: buttons, fields and what is in them, menus,
-links and words. It waits until nothing changes any more, so one call acts and sees what came of it. GTK, Qt and
+links and words. It waits until nothing changes any more, so one call acts and sees what came of it.
+The numbers stay, and a second `look` gives only what is new. `look all` gives everything, also the bars of a browser.
+GTK, Qt and
 Firefox do this by themselves, Chromium and Electron with `--force-renderer-accessibility`. Games and other apps that
 draw everything themselves tell nothing, there is `jff_test_screenshot` for them.
