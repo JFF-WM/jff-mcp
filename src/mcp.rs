@@ -33,15 +33,26 @@ impl<'a> Args<'a> {
     fn number(&self, name: &str) -> Result<Option<u64>> {
         match self.0.get(name) {
             None | Some(Value::Null) => Ok(None),
-            Some(value) => match value.as_u64() {
+            // some apps send everything as text
+            Some(value) => match value.as_u64().or_else(|| value.as_str()?.parse().ok()) {
                 Some(number) => Ok(Some(number)),
                 None => refuse!("{name} is a whole number"),
             },
         }
     }
 
-    fn full(&self) -> bool {
-        self.0.get("full") == Some(&Value::Bool(true))
+    fn flag(&self, name: &str) -> Result<bool> {
+        match self.0.get(name) {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(on)) => Ok(*on),
+            Some(Value::String(text)) if text == "true" => Ok(true),
+            Some(Value::String(text)) if text == "false" => Ok(false),
+            _ => refuse!("{name} is true or false"),
+        }
+    }
+
+    fn full(&self) -> Result<bool> {
+        self.flag("full")
     }
 
     fn area(&self) -> Result<Option<[u32; 4]>> {
@@ -56,7 +67,7 @@ impl<'a> Args<'a> {
 
     fn log(&self) -> Result<Want<'a>> {
         let lines = self.number("lines")?.unwrap_or(60).clamp(1, 2000);
-        Ok(Want { contains: self.text("contains")?, lines: lines as usize, full: self.full() })
+        Ok(Want { contains: self.text("contains")?, lines: lines as usize, full: self.full()? })
     }
 }
 
@@ -246,25 +257,25 @@ fn tools() -> Vec<Value> {
 
 fn call(test: &mut TestJff, name: &str, args: &Args) -> Result<Answer> {
     let picture = |picture: RgbImage| {
-        Ok(Answer::Picture(picture::shrink(&picture, args.area()?, args.full())?))
+        Ok(Answer::Picture(picture::shrink(&picture, args.area()?, args.full()?)?))
     };
     Ok(Answer::Text(match name {
         "jff_query" => {
             let reply = jff::query(args.text("what")?.unwrap_or_default(), args.text("arg")?)?;
-            if args.full() {
+            if args.full()? {
                 reply
             } else {
                 jff::brief(&reply)
             }
         }
-        "jff_protocols" => wayland::report(args.text("process")?, args.full())?,
+        "jff_protocols" => wayland::report(args.text("process")?, args.full()?)?,
         "jff_log" => logs::read(args.text("name")?, &args.log()?)?,
         "jff_screenshot" => {
             let (window, monitor) = (args.number("window")?, args.text("monitor")?);
             return picture(picture::screenshot(window, monitor)?);
         }
         "jff_test_start" => {
-            let desktop = args.0.get("desktop") == Some(&Value::Bool(true));
+            let desktop = args.flag("desktop")?;
             test.start(args.text("build")?, args.text("config")?.unwrap_or_default(), desktop)?
         }
         "jff_test_stop" => {
@@ -395,6 +406,16 @@ mod tests {
             let text = reply["result"]["content"][0]["text"].as_str().unwrap();
             assert!(!text.starts_with("no tool"), "{name}: {text}");
         }
+    }
+
+    #[test]
+    fn a_flag_can_come_as_text() {
+        let args = json!({"a": true, "b": "true", "c": "false", "d": "yes", "e": 1, "n": "7"});
+        let args = Args(args.as_object().unwrap());
+        assert!(args.flag("a").unwrap() && args.flag("b").unwrap());
+        assert!(!args.flag("c").unwrap() && !args.flag("none").unwrap());
+        assert!(args.flag("d").is_err() && args.flag("e").is_err());
+        assert_eq!((args.number("n").unwrap(), args.number("d").is_err()), (Some(7), true));
     }
 
     #[test]
