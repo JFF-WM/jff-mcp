@@ -41,10 +41,21 @@ pub fn own_home() -> PathBuf {
     folder("XDG_DATA_HOME", ".local/share").join("jff-mcp/desktop")
 }
 
-pub fn make_home() -> Result<PathBuf> {
+/// The home folder, and the lock on it: a browser does not work twice in one home. Whoever has the
+/// lock open has it, so the sandbox gets it and it is free when that ends.
+pub fn take_home() -> Result<(PathBuf, fs::File)> {
     let path = own_home();
     fs::DirBuilder::new().recursive(true).mode(0o700).create(&path)?;
-    Ok(path)
+    let lock = fs::File::create(path.with_extension("lock"))?;
+    // the last one may still be on its way out
+    let end = Instant::now() + Duration::from_secs(3);
+    while lock.try_lock().is_err() {
+        if Instant::now() > end {
+            refuse!("the AI desktop is open already, by another AI app. There is only one");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok((path, lock))
 }
 
 impl Desktop {

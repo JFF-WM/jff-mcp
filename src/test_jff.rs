@@ -7,6 +7,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -42,9 +43,22 @@ fn cache() -> PathBuf {
     folder("XDG_CACHE_HOME", ".cache").join("jff-mcp")
 }
 
-/// The sandbox has its `tmp` as /tmp and its `run` as /run/test.
+/// The sandbox has its `tmp` as /tmp and its `run` as /run/test. Every AI app starts a jff-mcp of
+/// its own, so each takes the first folder no other has, for as long as it runs.
 fn dir() -> PathBuf {
-    cache().join("test")
+    static TAKEN: OnceLock<(PathBuf, Option<File>)> = OnceLock::new();
+    let take = |name: String| {
+        let _ = fs::create_dir_all(cache());
+        let lock = File::create(cache().join(format!("{name}.lock"))).ok()?;
+        lock.try_lock().ok()?;
+        Some((cache().join(name), Some(lock)))
+    };
+    let free = || {
+        let names = (1..100).map(|n| if n == 1 { "test".into() } else { format!("test-{n}") });
+        let own = || (cache().join(format!("test-of-{}", std::process::id())), None);
+        names.into_iter().find_map(take).unwrap_or_else(own)
+    };
+    TAKEN.get_or_init(free).0.clone()
 }
 
 pub fn sandbox_log() -> PathBuf {
@@ -237,10 +251,15 @@ impl TestJff {
             ],
         );
         let mut folders = Vec::new();
+        let mut home_lock = None;
         if let Some(shares) = &shares {
             bwrap.arg("--share-net");
             desktop::add_name_server(&mut bwrap, &dir)?;
-            bwrap.arg("--bind").arg(desktop::make_home()?).arg("/tmp/home");
+            let (home, lock) = desktop::take_home()?;
+            bwrap.arg("--bind").arg(home).arg("/tmp/home");
+            // SAFETY: the descriptor is open, and only its flags change.
+            unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_SETFD, 0) };
+            home_lock = Some(lock);
             for shared in shares.there() {
                 let how = if shared.write { "--bind" } else { "--ro-bind" };
                 bwrap.arg(how).arg(&shared.path).arg(&shared.path);
@@ -264,7 +283,7 @@ impl TestJff {
         } else {
             self.test = Some(bwrap.spawn()?);
         }
-        drop(streams);
+        drop((streams, home_lock));
         self.wait_for_it()?;
         let build = if fix { "fix" } else { "installed" };
         if desktop {
