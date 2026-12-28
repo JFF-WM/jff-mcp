@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use crate::desktop::{self, Desktop};
 use crate::logs::{self, Want};
 use crate::ui::{self, Ui};
-use crate::{folder, inside, jff, refuse, run, Refused, Result};
+use image::RgbImage;
+
+use crate::{folder, inside, jff, picture, refuse, run, wayland, Refused, Result};
 
 /// Each start of the test jff uses up one connection to the jff around it.
 const STARTS: usize = 12;
@@ -125,18 +127,6 @@ fn write_bus_config(tmp: &Path) -> Result<()> {
     Ok(fs::write(tmp.join("bus/config"), config)?)
 }
 
-fn png_files(folder: &Path, found: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
-        match entry.file_type() {
-            Ok(kind) if kind.is_dir() => png_files(&entry.path(), found),
-            Ok(kind) if kind.is_file() && entry.path().extension().is_some_and(|e| e == "png") => {
-                found.push(entry.path());
-            }
-            _ => {}
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct TestJff {
     test: Option<Child>,
@@ -146,8 +136,6 @@ pub struct TestJff {
     ui: Option<Ui>,
     /// How many commands ran in this one.
     runs: usize,
-    /// Where jff saves its screenshots.
-    pictures: PathBuf,
 }
 
 impl Drop for TestJff {
@@ -245,16 +233,11 @@ impl TestJff {
                 ("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1"),
             ],
         );
-        self.pictures = dir.join("tmp/home");
         let mut folders = Vec::new();
         if let Some(shares) = &shares {
             bwrap.arg("--share-net");
             desktop::add_name_server(&mut bwrap, &dir)?;
             bwrap.arg("--bind").arg(desktop::make_home()?).arg("/tmp/home");
-            // not in the home that stays, they would pile up
-            self.pictures = dir.join("pictures");
-            fs::create_dir(&self.pictures)?;
-            bwrap.arg("--bind").arg(&self.pictures).arg("/tmp/home/Pictures/Screenshots");
             for shared in shares.there() {
                 let how = if shared.write { "--bind" } else { "--ro-bind" };
                 bwrap.arg(how).arg(&shared.path).arg(&shared.path);
@@ -437,34 +420,15 @@ impl TestJff {
         Ok(logs::tail(&path, want))
     }
 
-    pub fn screenshot(&mut self, window: Option<u64>) -> Result<Vec<u8>> {
+    pub fn screenshot(&mut self, window: Option<u64>) -> Result<RgbImage> {
         let socket = self.socket()?;
         if let Some(id) = window {
             let reply = jff::ask(&socket, &format!("window-thumbnail {id} 1600 1200 own"))?;
             let run = dir().join("run");
             let path = Path::new(reply["path"].as_str().unwrap_or_default());
-            return inside::read(&run, path.strip_prefix("/run/test")?);
+            return picture::read(&inside::read(&run, path.strip_prefix("/run/test")?)?);
         }
-        // Not with grim: a jff in a window says its screen is upside down, and grim turns it.
-        let home = self.pictures.clone();
-        let pictures = || {
-            let mut found = Vec::new();
-            png_files(&home, &mut found);
-            found
-        };
-        let before = pictures();
-        jff::ask(&socket, "screenshot-fullscreen")?;
-        let end = Instant::now() + Duration::from_secs(8);
-        while Instant::now() < end {
-            for path in pictures().into_iter().filter(|path| !before.contains(path)) {
-                let picture = inside::read(&home, path.strip_prefix(&home)?)?;
-                if picture.ends_with(b"IEND\xaeB`\x82") {
-                    return Ok(picture);
-                }
-            }
-            sleep(Duration::from_millis(100));
-        }
-        refuse!("the test jff saved no picture");
+        wayland::picture(&socket.with_file_name(jff::display(&socket)), None)
     }
 
     pub fn build(&mut self) -> Result<String> {
@@ -593,7 +557,7 @@ pub fn supervise(fds: &[&str]) -> Result<()> {
 
 /// Programs some tools need that are not installed.
 pub fn needs() -> Vec<&'static str> {
-    ["bwrap", "grim", "notify-send"].into_iter().filter(|name| !run::exists(name)).collect()
+    ["bwrap", "notify-send"].into_iter().filter(|name| !run::exists(name)).collect()
 }
 
 #[cfg(test)]

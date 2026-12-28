@@ -1,15 +1,18 @@
-//! Which protocols jff offers, and typing what no key is for.
+//! Which protocols jff offers, typing what no key is for, and pictures of a monitor.
 
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use crate::{inside, jff, refuse, run, Result};
+use image::RgbImage;
+
+use crate::{inside, jff, refuse, run, Refused, Result};
 
 type Globals = BTreeMap<String, u32>;
 
@@ -75,6 +78,23 @@ impl Wire {
                 _ => {}
             }
         }
+    }
+
+    /// Version 1 of the first global with this name.
+    fn bind(&mut self, globals: &[(u32, String, u32)], name: &str, id: u32) -> Result<()> {
+        let Some((number, ..)) = globals.iter().find(|(_, known, _)| known == name) else {
+            refuse!("jff does not offer {name}");
+        };
+        self.bind_number(*number, name, 1, id)
+    }
+
+    fn bind_number(&mut self, number: u32, name: &str, version: u32, id: u32) -> Result<()> {
+        let mut padded = name.as_bytes().to_vec();
+        padded.resize((name.len() + 1).next_multiple_of(4), 0);
+        let mut args = vec![number, name.len() as u32 + 1];
+        args.extend((0..padded.len() / 4).filter_map(|at| word(&padded, at * 4)));
+        args.extend([version, id]);
+        self.send(2, 0, &args)
     }
 }
 
@@ -146,28 +166,10 @@ fn type_with(display: &Path, keymap: &str, presses: &[u32]) -> Result<()> {
     const MANAGER: &str = "zwp_virtual_keyboard_manager_v1";
     let mut wire = Wire::connect(display)?;
     let globals = wire.globals()?;
-    let mut bind = |name: &str, id: u32| -> Result<()> {
-        let Some((number, ..)) = globals.iter().find(|(_, known, _)| known == name) else {
-            refuse!("jff does not offer {name}");
-        };
-        let mut padded = name.as_bytes().to_vec();
-        padded.resize((name.len() + 1).next_multiple_of(4), 0);
-        let mut args = vec![*number, name.len() as u32 + 1];
-        args.extend((0..padded.len() / 4).filter_map(|at| word(&padded, at * 4)));
-        args.extend([1, id]);
-        wire.send(2, 0, &args)
-    };
-    bind("wl_seat", 4)?;
-    bind(MANAGER, 5)?;
+    wire.bind(&globals, "wl_seat", 4)?;
+    wire.bind(&globals, MANAGER, 5)?;
     wire.send(5, 0, &[4, 6])?;
-    // SAFETY: a plain call, and what it returns is checked and nobody else's.
-    let mut file = unsafe {
-        let fd = libc::memfd_create(c"keymap".as_ptr(), libc::MFD_CLOEXEC);
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        File::from_raw_fd(fd)
-    };
+    let mut file = memory()?;
     file.write_all(keymap.as_bytes())?;
     // keymap: format 1 is xkb, the descriptor goes beside it
     send_with(&wire.stream, &message(6, 0, &[1, keymap.len() as u32]), &file)?;
@@ -183,11 +185,100 @@ fn type_with(display: &Path, keymap: &str, presses: &[u32]) -> Result<()> {
         match wire.event()? {
             (7, ..) => return Ok(()),
             (DISPLAY, 0, body) => {
-                refuse!(
-                    "jff refused it: {}",
-                    String::from_utf8_lossy(body.get(12..).unwrap_or(&[]))
-                )
+                refuse!("jff refused it: {}", why(&body))
             }
+            _ => {}
+        }
+    }
+}
+
+/// A file that is only in memory.
+fn memory() -> Result<File> {
+    // SAFETY: a plain call, and what it returns is checked and nobody else's.
+    unsafe {
+        let fd = libc::memfd_create(c"jff-mcp".as_ptr(), libc::MFD_CLOEXEC);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(File::from_raw_fd(fd))
+    }
+}
+
+fn why(error: &[u8]) -> String {
+    let text = error.get(12..).unwrap_or_default();
+    String::from_utf8_lossy(text).trim_end_matches('\0').into()
+}
+
+/// What is on a monitor, the first one without a name. jff turns it upright itself.
+pub fn picture(display: &Path, monitor: Option<&str>) -> Result<RgbImage> {
+    const MANAGER: &str = "zwlr_screencopy_manager_v1";
+    const SHM: u32 = 4;
+    const COPY: u32 = 5;
+    const OUTPUTS: u32 = 6;
+    let mut wire = Wire::connect(display)?;
+    let globals = wire.globals()?;
+    wire.bind(&globals, "wl_shm", SHM)?;
+    wire.bind(&globals, MANAGER, COPY)?;
+    let outputs = globals.iter().filter(|(_, name, _)| name == "wl_output");
+    // new ids have to come without a gap
+    let synced = OUTPUTS + outputs.clone().count() as u32;
+    let [frame, pool, buffer] = [1, 2, 3].map(|n| synced + n);
+    for ((number, name, version), id) in outputs.zip(OUTPUTS..) {
+        // 4 is the first that tells the name
+        wire.bind_number(*number, name, (*version).min(4), id)?;
+    }
+    wire.send(DISPLAY, SYNC, &[synced])?;
+    let mut output = monitor.is_none().then_some(OUTPUTS);
+    loop {
+        match wire.event()? {
+            (id, ..) if id == synced => break,
+            (DISPLAY, 0, body) => refuse!("jff refused it: {}", why(&body)),
+            (id, 4, body) if (OUTPUTS..synced).contains(&id) => {
+                let length = word(&body, 0).unwrap_or(0) as usize;
+                let name = body.get(4..(3 + length).max(4));
+                if name.is_some_and(|name| Some(name) == monitor.map(str::as_bytes)) {
+                    output = Some(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(output) = output else {
+        refuse!("no monitor {:?}", monitor.unwrap_or_default());
+    };
+    wire.send(COPY, 0, &[frame, 0, output])?;
+    let mut shape = None;
+    loop {
+        match (wire.event()?, &shape) {
+            ((id, 0, body), None) if id == frame => {
+                let part = |at: usize| word(&body, at * 4).unwrap_or(0);
+                let (format, width, height, stride) = (part(0), part(1), part(2), part(3));
+                let fine = (1..=32768).contains(&width) && (1..=32768).contains(&height);
+                if !fine || format > 1 || stride != width * 4 {
+                    refuse!("jff gives a picture of an unknown kind");
+                }
+                let size = stride as u64 * height as u64;
+                let Ok(length) = i32::try_from(size) else {
+                    refuse!("the picture is too big");
+                };
+                let file = memory()?;
+                file.set_len(size)?;
+                send_with(&wire.stream, &message(SHM, 0, &[pool, length as u32]), &file)?;
+                wire.send(pool, 0, &[buffer, 0, width, height, stride, format])?;
+                wire.send(frame, 0, &[buffer])?;
+                shape = Some((file, width, height, size));
+            }
+            ((id, 2, _), Some((file, width, height, size))) if id == frame => {
+                let mut data = vec![0; *size as usize];
+                file.read_exact_at(&mut data, 0)?;
+                let data = data.chunks_exact(4).flat_map(|dot| [dot[2], dot[1], dot[0]]).collect();
+                let picture = RgbImage::from_raw(*width, *height, data);
+                return picture.ok_or_else(|| Refused("the picture is not whole".into()));
+            }
+            ((id, 3, _), _) if id == frame => {
+                refuse!("jff gave no picture, the monitor may be off")
+            }
+            ((DISPLAY, 0, body), _) => refuse!("jff refused it: {}", why(&body)),
             _ => {}
         }
     }

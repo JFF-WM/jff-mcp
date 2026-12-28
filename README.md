@@ -20,7 +20,7 @@ cargo install --locked --git https://github.com/JFF-WM/jff-mcp
 server only needs the path of the program. `jff-mcp check` tries it without an AI, `jff-mcp uninstall` takes it
 out of Claude Desktop.
 
-The test jff needs `bubblewrap`, using apps by name `at-spi2-core`, and screenshots of your session need `notify-send` and `grim`. The AI desktop needs `passt`.
+The test jff needs `bubblewrap`, using apps by name `at-spi2-core`, and screenshots of your session need `notify-send`. The AI desktop needs `passt`.
 
 ## The AI desktop
 
@@ -50,7 +50,7 @@ run it.
 | `jff_query` | the state of jff: windows, monitors, workspaces, stats and more |
 | `jff_protocols` | the Wayland protocols it offers, also as one program sees them |
 | `jff_log` | its logs, made short |
-| `jff_screenshot` | a window or a monitor, after you allow it |
+| `jff_screenshot` | a window or a monitor, or a part of it, after you allow it |
 | `jff_test_start`, `jff_test_stop` | open and close the test jff, with a config, or the AI desktop |
 | `jff_test_kill` | crash it, to see what survives |
 | `jff_test_do` | use its apps by name (below), and every `jff msg` request |

@@ -4,13 +4,14 @@ use std::io::Cursor;
 use std::process::Command;
 use std::time::Duration;
 
-use image::{codecs::jpeg::JpegEncoder, imageops::FilterType};
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::{self, FilterType};
+use image::{GenericImageView, RgbImage};
 
-use crate::{jff, refuse, run, Result};
+use crate::{jff, refuse, run, wayland, Refused, Result};
 
-const WIDTH: u32 = 1000;
+const DOTS: f64 = 800.0 * 450.0;
 const ASK: Duration = Duration::from_secs(45);
-const WAIT: Duration = Duration::from_secs(15);
 
 /// Asks the user with a notification. Anything but a click on Allow is a no.
 fn allowed(what: &str) -> Result<bool> {
@@ -31,34 +32,51 @@ fn allowed(what: &str) -> Result<bool> {
     Ok(done.ok && said.split_whitespace().last() == Some("allow"))
 }
 
-/// At most [`WIDTH`] wide, as JPEG. As it is when that does not work out.
-pub fn smaller(picture: Vec<u8>) -> Vec<u8> {
-    let Ok(mut image) = image::load_from_memory(&picture) else {
-        return picture;
+/// The size a picture is sent in: small text can still be read, and it costs an AI little.
+fn small(width: u32, height: u32) -> (u32, u32) {
+    let scale = (DOTS / (width as f64 * height as f64)).sqrt().min(1.0);
+    let part = |side: u32| ((side as f64 * scale).round() as u32).max(1);
+    (part(width), part(height))
+}
+
+/// `area` is x, y, width and height in the small picture, that part is sent as sharp as fits.
+pub fn shrink(picture: &RgbImage, area: Option<[u32; 4]>, full: bool) -> Result<Vec<u8>> {
+    let (width, height) = picture.dimensions();
+    let mut part = picture.view(0, 0, width, height);
+    if let Some([x, y, w, h]) = area {
+        let (small_width, small_height) = small(width, height);
+        if w == 0 || h == 0 || x >= small_width || y >= small_height {
+            refuse!("the area is not in the picture, that is {small_width}x{small_height}");
+        }
+        let scale = width as f64 / small_width as f64;
+        let big = |side: u32| (side as f64 * scale) as u32;
+        let (x, y) = (big(x).min(width - 1), big(y).min(height - 1));
+        let (w, h) = (big(w).clamp(1, width - x), big(h).clamp(1, height - y));
+        part = picture.view(x, y, w, h);
+    }
+    let (width, height) = part.dimensions();
+    let size = small(width, height);
+    let picture = if full || size == (width, height) {
+        part.to_image()
+    } else {
+        imageops::resize(&*part, size.0, size.1, FilterType::CatmullRom)
     };
-    if image.width() > WIDTH {
-        image = image.resize(WIDTH, u32::MAX, FilterType::Triangle);
-    }
     let mut out = Cursor::new(Vec::new());
-    match image.to_rgb8().write_with_encoder(JpegEncoder::new_with_quality(&mut out, 85)) {
-        Ok(()) => out.into_inner(),
-        Err(_) => picture,
+    let quality = if full { 85 } else { 60 };
+    picture
+        .write_with_encoder(JpegEncoder::new_with_quality(&mut out, quality))
+        .map_err(|err| Refused(format!("the picture could not be written: {err}")))?;
+    Ok(out.into_inner())
+}
+
+pub fn read(png: &[u8]) -> Result<RgbImage> {
+    match image::load_from_memory(png) {
+        Ok(picture) => Ok(picture.to_rgb8()),
+        Err(err) => refuse!("the picture could not be read: {err}"),
     }
 }
 
-fn grim(display: &str, monitor: &str) -> Result<Vec<u8>> {
-    let mut grim = Command::new("grim");
-    grim.args(["-t", "png", "-l", "1", "-o", monitor, "-"])
-        .env("XDG_RUNTIME_DIR", jff::runtime_dir())
-        .env("WAYLAND_DISPLAY", display);
-    let done = run::run(&mut grim, WAIT)?;
-    if !done.ok {
-        refuse!("grim failed: {}", done.err);
-    }
-    Ok(done.out)
-}
-
-pub fn screenshot(window: Option<u64>, monitor: Option<&str>) -> Result<Vec<u8>> {
+pub fn screenshot(window: Option<u64>, monitor: Option<&str>) -> Result<RgbImage> {
     let socket = jff::find()?;
     let what = match (window, monitor) {
         (Some(id), None) => {
@@ -73,9 +91,6 @@ pub fn screenshot(window: Option<u64>, monitor: Option<&str>) -> Result<Vec<u8>>
             if !names.contains(&monitor) {
                 refuse!("no monitor {monitor:?}, there are: {}", names.join(", "));
             }
-            if !run::exists("grim") {
-                refuse!("grim is needed for a picture of a monitor");
-            }
             format!("The whole monitor {monitor}")
         }
         _ => refuse!("name a window or a monitor, one of them"),
@@ -86,11 +101,11 @@ pub fn screenshot(window: Option<u64>, monitor: Option<&str>) -> Result<Vec<u8>>
     }
     if let Some(id) = window {
         let reply = jff::ask(&socket, &format!("window-thumbnail {id} 1600 1200 own"))?;
-        return Ok(std::fs::read(reply["path"].as_str().unwrap_or_default())?);
+        return read(&std::fs::read(reply["path"].as_str().unwrap_or_default())?);
     }
     // the notification goes first
     std::thread::sleep(Duration::from_millis(600));
-    grim(&jff::display(&socket), monitor.unwrap_or_default())
+    wayland::picture(&jff::runtime_dir().join(jff::display(&socket)), monitor)
 }
 
 #[cfg(test)]
@@ -99,12 +114,33 @@ mod tests {
 
     #[test]
     fn a_big_picture_gets_small_and_keeps_its_shape() {
-        let mut png = Cursor::new(Vec::new());
-        let big = image::RgbaImage::from_pixel(2000, 1000, image::Rgba([200, 10, 10, 255]));
-        big.write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let out = image::load_from_memory(&smaller(png.into_inner())).unwrap().to_rgb8();
-        assert_eq!(out.dimensions(), (1000, 500));
-        assert!(out.get_pixel(500, 250)[0] > 180);
-        assert_eq!(smaller(b"no picture".to_vec()), b"no picture");
+        let size = |w, h| {
+            let jpeg = shrink(&RgbImage::new(w, h), None, false).unwrap();
+            image::load_from_memory(&jpeg).unwrap().to_rgb8().dimensions()
+        };
+        assert_eq!(size(1920, 1080), (800, 450));
+        assert_eq!(size(2560, 1080), (924, 390));
+        assert_eq!(size(300, 200), (300, 200));
+    }
+
+    #[test]
+    fn a_part_is_as_sharp_as_it_was() {
+        let red = image::Rgb([220, 10, 10]);
+        let picture = RgbImage::from_fn(1920, 1080, |x, y| {
+            if x >= 960 && y < 540 {
+                red
+            } else {
+                image::Rgb([0; 3])
+            }
+        });
+        let part = |area| {
+            let jpeg = shrink(&picture, Some(area), false)?;
+            Ok::<_, Refused>(image::load_from_memory(&jpeg).unwrap().to_rgb8())
+        };
+        let corner = part([400, 0, 200, 100]).unwrap();
+        assert_eq!(corner.dimensions(), (480, 240));
+        assert!(corner.get_pixel(5, 235)[0] > 180);
+        assert_eq!(part([700, 400, 900, 900]).unwrap().dimensions(), (240, 120));
+        assert!(part([800, 0, 10, 10]).is_err() && part([0, 0, 0, 5]).is_err());
     }
 }

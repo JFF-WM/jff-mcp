@@ -3,6 +3,7 @@
 use std::io::{BufRead, Write};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
+use image::RgbImage;
 use serde_json::{json, Map, Value};
 
 use crate::logs::{self, Want};
@@ -43,6 +44,16 @@ impl<'a> Args<'a> {
         self.0.get("full") == Some(&Value::Bool(true))
     }
 
+    fn area(&self) -> Result<Option<[u32; 4]>> {
+        let Some(area) = self.0.get("area").filter(|area| !area.is_null()) else {
+            return Ok(None);
+        };
+        match serde_json::from_value(area.clone()) {
+            Ok(area) => Ok(Some(area)),
+            Err(_) => refuse!("area is [x, y, width, height]"),
+        }
+    }
+
     fn log(&self) -> Result<Want<'a>> {
         let lines = self.number("lines")?.unwrap_or(60).clamp(1, 2000);
         Ok(Want { contains: self.text("contains")?, lines: lines as usize, full: self.full() })
@@ -75,7 +86,12 @@ fn tool(name: &str, title: &str, description: &str, properties: Value, reads: bo
 }
 
 fn tools() -> Vec<Value> {
-    let full_size = json!({"type": "boolean", "description": "full size, else 1000 pixels wide"});
+    let full_size = json!({"type": "boolean", "description": "full size, costs a lot more"});
+    let about = "[x, y, width, height] in the picture as it comes without this: only that part, \
+                 sharper";
+    let four = json!({"type": "integer", "minimum": 0});
+    let area =
+        json!({"type": "array", "items": four, "minItems": 4, "maxItems": 4, "description": about});
     let log = |name: Value| {
         json!({
             "name": name,
@@ -137,6 +153,7 @@ fn tools() -> Vec<Value> {
             json!({
                 "window": {"type": "integer"},
                 "monitor": {"type": "string"},
+                "area": area,
                 "full": full_size,
             }),
             true,
@@ -195,7 +212,7 @@ fn tools() -> Vec<Value> {
             "Picture of the test jff",
             "A picture of the test jff, or of one window in it. Nothing of the real session is in \
              it.",
-            json!({"window": {"type": "integer"}, "full": full_size}),
+            json!({"window": {"type": "integer"}, "area": area, "full": full_size}),
             true,
         ),
         tool(
@@ -228,8 +245,8 @@ fn tools() -> Vec<Value> {
 }
 
 fn call(test: &mut TestJff, name: &str, args: &Args) -> Result<Answer> {
-    let picture = |picture: Vec<u8>| {
-        Answer::Picture(if args.full() { picture } else { picture::smaller(picture) })
+    let picture = |picture: RgbImage| {
+        Ok(Answer::Picture(picture::shrink(&picture, args.area()?, args.full())?))
     };
     Ok(Answer::Text(match name {
         "jff_query" => {
@@ -244,7 +261,7 @@ fn call(test: &mut TestJff, name: &str, args: &Args) -> Result<Answer> {
         "jff_log" => logs::read(args.text("name")?, &args.log()?)?,
         "jff_screenshot" => {
             let (window, monitor) = (args.number("window")?, args.text("monitor")?);
-            return Ok(picture(picture::screenshot(window, monitor)?));
+            return picture(picture::screenshot(window, monitor)?);
         }
         "jff_test_start" => {
             let desktop = args.0.get("desktop") == Some(&Value::Bool(true));
@@ -270,7 +287,7 @@ fn call(test: &mut TestJff, name: &str, args: &Args) -> Result<Answer> {
             };
             test.run(command, args.0.get("wait").and_then(Value::as_f64).unwrap_or(1.0))?
         }
-        "jff_test_screenshot" => return Ok(picture(test.screenshot(args.number("window")?)?)),
+        "jff_test_screenshot" => return picture(test.screenshot(args.number("window")?)?),
         "jff_test_log" => test.log(args.text("name")?.unwrap_or("jff"), &args.log()?)?,
         "jff_test_build" => test.build()?,
         "jff_test_build_status" => test.build_status(),
@@ -282,12 +299,8 @@ fn result(done: Result<Answer>) -> Value {
     let error = done.is_err();
     let content = match done {
         Ok(Answer::Picture(picture)) => {
-            let png = picture.starts_with(b"\x89PNG");
-            json!({
-                "type": "image",
-                "data": STANDARD.encode(picture),
-                "mimeType": if png { "image/png" } else { "image/jpeg" },
-            })
+            let data = STANDARD.encode(picture);
+            json!({"type": "image", "data": data, "mimeType": "image/jpeg"})
         }
         Ok(Answer::Text(mut text)) | Err(crate::Refused(mut text)) => {
             if let Some((cut, _)) = text.char_indices().nth(MAX_TEXT) {
