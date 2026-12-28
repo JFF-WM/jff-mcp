@@ -1,1 +1,25 @@
-/target
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+*.profraw
+perf.data*
+flamegraph.svg
+
+# editors and systems
+.idea/
+.vscode/
+.zed/
+*.swp
+*~
+.directory
+.DS_Store
+
+# local only
+.env
+.env.*
+*.log
+/tmp/
+
+# not part of this project
+/jogo/
