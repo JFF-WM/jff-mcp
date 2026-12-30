@@ -1,9 +1,10 @@
 //! MCP server for jff: reads the running one, and has a test jff of its own to play with.
 //!
-//! The running jff is only read. The test jff is a window with a second jff in a sandbox: no
+//! The running jff is only read, unless the user allows more in the popup jff shows. The test jff is a window with a second jff in a sandbox: no
 //! network, no home folder, no way to the session around it. The AI desktop is the same with
 //! what the user gave it.
 
+mod control;
 mod desktop;
 mod inside;
 mod jff;
@@ -12,6 +13,7 @@ mod mcp;
 mod picture;
 mod run;
 mod setup;
+mod steps;
 mod test_jff;
 mod ui;
 mod wayland;

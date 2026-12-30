@@ -1,5 +1,5 @@
-//! What is on the windows of the test jff, as the apps tell it to screen readers (AT-SPI), and using it
-//! by name.
+//! What is on the windows of a jff, as the apps tell it to screen readers (AT-SPI), and using it by
+//! name.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -12,7 +12,8 @@ use serde_json::Value;
 use zbus::blocking::connection::Builder;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
-use crate::{inside, jff, refuse, wayland, Refused, Result};
+use crate::jff::{self, Jff};
+use crate::{inside, refuse, wayland, Refused, Result};
 
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const ACTION: &str = "org.a11y.atspi.Action";
@@ -137,7 +138,7 @@ struct Within {
     bar: bool,
 }
 
-/// The apps of one test jff. What can be used keeps its number.
+/// The apps of one jff. What can be used keeps its number.
 pub struct Ui {
     bus: zbus::Connection,
     found: Vec<(usize, Element)>,
@@ -207,14 +208,24 @@ pub fn enable() {
 }
 
 impl Ui {
-    /// `run` is what the sandbox has as /run/test.
+    /// The apps of the test jff. `run` is what the sandbox has as /run/test.
     pub fn connect(run: &Path) -> Result<Self> {
+        Self::on(run, "/run/test/", "is dbus installed?")
+    }
+
+    /// The apps of the real session.
+    pub fn of_session() -> Result<Self> {
+        let run = jff::runtime_dir();
+        let inside = format!("{}/", run.display());
+        Self::on(&run, &inside, "is there one in $XDG_RUNTIME_DIR?")
+    }
+
+    /// `known_as` is what the apps call the folder `run`.
+    fn on(run: &Path, known_as: &str, hint: &str) -> Result<Self> {
         let session = Builder::async_io_unix_stream(inside::connect_to(&run.join("bus"))?)
             .method_timeout(Duration::from_secs(5))
             .build()
-            .map_err(|err| {
-                Refused(format!("no D-Bus in the test jff, is dbus installed? {err}"))
-            })?;
+            .map_err(|err| Refused(format!("no D-Bus, {hint} {err}")))?;
         let address: String = session
             .call_method(
                 Some("org.a11y.Bus"),
@@ -228,7 +239,8 @@ impl Ui {
                 Refused(format!("apps cannot be read, at-spi2-core is missing or fails: {err}"))
             })?;
         // whoever answered may be anything, so only a socket in there will do
-        let path = address.split(',').next().and_then(|a| a.strip_prefix("unix:path=/run/test/"));
+        let path = address.split(',').next().and_then(|a| a.strip_prefix("unix:path="));
+        let path = path.and_then(|path| path.strip_prefix(known_as));
         let Some(path) = path else {
             refuse!("apps cannot be read, their bus is at {address:?}");
         };
@@ -495,8 +507,8 @@ impl Ui {
         out
     }
 
-    fn once(&self, socket: &Path, only: Option<u64>) -> Result<Vec<Line>> {
-        let reply = jff::ask(socket, "windows")?;
+    fn once(&self, jff: &Jff, only: Option<u64>) -> Result<Vec<Line>> {
+        let reply = jff.ask("windows")?;
         let windows = reply["windows"].as_array().cloned().unwrap_or_default();
         let root =
             ("org.a11y.atspi.Registry".into(), "/org/a11y/atspi/accessible/root".try_into()?);
@@ -538,12 +550,12 @@ impl Ui {
 
     /// What there is to use, each with its number, once it stopped changing. Of a window that was
     /// looked at before only what is new, unless `all` is wanted.
-    pub fn look(&mut self, socket: &Path, only: Option<u64>, all: bool) -> Result<String> {
+    pub fn look(&mut self, jff: &Jff, only: Option<u64>, all: bool) -> Result<String> {
         let start = Instant::now();
-        let mut lines = self.once(socket, only)?;
+        let mut lines = self.once(jff, only)?;
         loop {
             sleep(Duration::from_millis(100));
-            let now = self.once(socket, only)?;
+            let now = self.once(jff, only)?;
             let same = now == lines;
             lines = now;
             // Some only begin to tell when they are asked. Those that never do are waited for once.
@@ -570,7 +582,7 @@ impl Ui {
             };
             if *silent {
                 self.silent.insert(*id);
-                out.push(format!("{title}: tells nothing about itself, use jff_test_screenshot"));
+                out.push(format!("{title}: tells nothing about itself, take a screenshot"));
                 continue;
             }
             // where a browser is stays of interest
@@ -616,7 +628,7 @@ impl Ui {
     }
 
     /// The element with this number, or with this name.
-    fn pick(&mut self, socket: &Path, what: &str, field: bool) -> Result<Element> {
+    fn pick(&mut self, jff: &Jff, what: &str, field: bool) -> Result<Element> {
         if let Ok(number) = what.parse::<usize>() {
             let Some((_, element)) = self.found.iter().find(|(known, _)| *known == number) else {
                 refuse!("there is no {number} now, `look` again");
@@ -626,14 +638,14 @@ impl Ui {
         let wanted = what.to_lowercase();
         let end = Instant::now() + SPEAK;
         loop {
-            let lines = self.once(socket, None)?;
+            let lines = self.once(jff, None)?;
             self.count(&lines);
             let mut fits = named(&self.found, &wanted, field);
             if fits.iter().any(|fit| !fit.1.bar) {
                 fits.retain(|fit| !fit.1.bar);
             }
             if fits.len() > 1 {
-                let focused = jff::ask(socket, "focused")?["window"]["id"].as_u64();
+                let focused = jff.ask("focused")?["window"]["id"].as_u64();
                 let here = |fit: &&(usize, &Element)| Some(fit.1.window) == focused;
                 if fits.iter().filter(here).count() == 1 {
                     fits.retain(|fit| here(&fit));
@@ -655,9 +667,9 @@ impl Ui {
     }
 
     /// To an item of an open popup with the arrow keys.
-    fn step_to(&self, socket: &Path, element: &Element) -> Result<()> {
+    fn step_to(&self, jff: &Jff, element: &Element) -> Result<()> {
         let mut now = Vec::new();
-        for line in self.once(socket, Some(element.window))? {
+        for line in self.once(jff, Some(element.window))? {
             if let Line::Use(item) = line {
                 now.extend((item.adrift && item.role == element.role).then_some(item));
             }
@@ -672,31 +684,35 @@ impl Ui {
             None => ("Down", to + 1),
         };
         for _ in 0..times {
-            jff::ask(socket, &format!("type-key {key}"))?;
+            jff.ask(&format!("type-key {key}"))?;
         }
-        jff::ask(socket, "type-key Return")?;
+        jff.ask("type-key Return")?;
         Ok(())
     }
 
-    fn press_it(&self, socket: &Path, element: &Element) -> Result<()> {
+    fn press_it(&self, jff: &Jff, element: &Element) -> Result<()> {
         if element.states & (ENABLED | SENSITIVE) == 0 {
             refuse!("{} cannot be used now", element.says());
         }
         if element.adrift && !element.role.contains("button") {
-            return self.step_to(socket, element);
+            return self.step_to(jff, element);
         }
-        let info = &jff::ask(socket, &format!("window-info {}", element.window))?["window"];
+        let info = &jff.ask(&format!("window-info {}", element.window))?["window"];
         let number = |name: &str| info[name].as_i64().unwrap_or(0) as i32;
         let place = &element.place;
         // GTK 4 says where the content of a button begins: a bit before the middle is right for all
         let (x, y) = (place.x + place.width * 2 / 5, place.y + place.height * 2 / 5);
         if (0..number("width")).contains(&x) && (0..number("height")).contains(&y) {
             if info["focused"] != true {
-                jff::ask(socket, &format!("focus {}", element.window))?;
+                jff.ask(&format!("focus {}", element.window))?;
             }
-            jff::ask(socket, &format!("move-cursor {} {}", number("x") + x, number("y") + y))?;
-            jff::ask(socket, "click left")?;
+            jff.ask(&format!("move-cursor {} {}", number("x") + x, number("y") + y))?;
+            jff.ask("click left")?;
             return Ok(());
+        }
+        // that goes around jff, which has to allow it
+        if jff.real {
+            refuse!("{} is out of sight, scroll to it first", element.says());
         }
         let done: bool = zbus::block_on(self.call(&element.id, ACTION, "DoAction", &0))?;
         if !done {
@@ -705,30 +721,38 @@ impl Ui {
         Ok(())
     }
 
-    pub fn press(&mut self, socket: &Path, what: &str) -> Result<()> {
-        let element = self.pick(socket, what, false)?;
-        self.press_it(socket, &element)
+    pub fn press(&mut self, jff: &Jff, what: &str) -> Result<()> {
+        let element = self.pick(jff, what, false)?;
+        self.press_it(jff, &element)
     }
 
-    pub fn fill(&mut self, socket: &Path, what: &str, text: &str) -> Result<()> {
-        let element = self.pick(socket, what, true)?;
-        if element.value.is_none() {
-            refuse!("{} takes no text", element.says());
-        }
-        self.press_it(socket, &element)?;
-        sleep(Duration::from_millis(50));
+    fn set_text(&self, element: Element, text: &str) -> bool {
         let set =
             zbus::block_on(self.call::<_, bool>(&element.id, EDITABLE, "SetTextContents", &text));
         let end = Instant::now() + Duration::from_millis(400);
         while set.is_ok() && Instant::now() < end {
             if zbus::block_on(self.text(&element.id)).as_deref() == Some(text) {
-                return Ok(());
+                return true;
             }
             sleep(Duration::from_millis(40));
         }
-        jff::ask(socket, "type-key ctrl+a")?;
-        jff::ask(socket, "type-key BackSpace")?;
-        type_text(socket, text)
+        false
+    }
+
+    pub fn fill(&mut self, jff: &Jff, what: &str, text: &str) -> Result<()> {
+        let element = self.pick(jff, what, true)?;
+        if element.value.is_none() {
+            refuse!("{} takes no text", element.says());
+        }
+        self.press_it(jff, &element)?;
+        sleep(Duration::from_millis(50));
+        // as above, there it is typed
+        if !jff.real && self.set_text(element, text) {
+            return Ok(());
+        }
+        jff.ask("type-key ctrl+a")?;
+        jff.ask("type-key BackSpace")?;
+        type_text(jff, text)
     }
 }
 
@@ -796,9 +820,13 @@ fn title(id: u64, window: &Value) -> String {
 }
 
 /// Into whatever has the focus.
-pub fn type_text(socket: &Path, text: &str) -> Result<()> {
+pub fn type_text(jff: &Jff, text: &str) -> Result<()> {
     if !text.is_ascii() {
-        return wayland::type_any(&socket.with_file_name(jff::display(socket)), text);
+        // a keyboard of our own: jff says first whether one may type now
+        if jff.real {
+            jff.ask("type-key shift")?;
+        }
+        return wayland::type_any(&jff.display(), text);
     }
     for letter in text.chars() {
         let key = match letter {
@@ -807,7 +835,7 @@ pub fn type_text(socket: &Path, text: &str) -> Result<()> {
             letter if letter.is_ascii_alphanumeric() => letter.to_string(),
             letter => format!("U{:04X}", u32::from(letter)),
         };
-        jff::ask(socket, &format!("type-key {key}"))?;
+        jff.ask(&format!("type-key {key}"))?;
     }
     Ok(())
 }

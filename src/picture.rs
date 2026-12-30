@@ -8,7 +8,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::{self, FilterType};
 use image::{GenericImageView, RgbImage};
 
-use crate::{jff, refuse, run, wayland, Refused, Result};
+use crate::{control, jff, refuse, run, wayland, Refused, Result};
 
 const DOTS: f64 = 800.0 * 450.0;
 const ASK: Duration = Duration::from_secs(45);
@@ -95,8 +95,9 @@ pub fn screenshot(window: Option<u64>, monitor: Option<&str>) -> Result<RgbImage
         }
         _ => refuse!("name a window or a monitor, one of them"),
     };
+    let asks = !control::is_on();
     // notifications can have markup
-    if !allowed(&what.replace('<', "").replace('&', "+"))? {
+    if asks && !allowed(&what.replace('<', "").replace('&', "+"))? {
         refuse!("the user did not allow this screenshot");
     }
     if let Some(id) = window {
@@ -104,7 +105,9 @@ pub fn screenshot(window: Option<u64>, monitor: Option<&str>) -> Result<RgbImage
         return read(&std::fs::read(reply["path"].as_str().unwrap_or_default())?);
     }
     // the notification goes first
-    std::thread::sleep(Duration::from_millis(600));
+    if asks {
+        std::thread::sleep(Duration::from_millis(600));
+    }
     wayland::picture(&jff::runtime_dir().join(jff::display(&socket)), monitor)
 }
 

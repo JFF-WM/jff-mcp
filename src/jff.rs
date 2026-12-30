@@ -83,6 +83,36 @@ pub fn ask(socket: &Path, line: &str) -> Result<Value> {
     Ok(reply)
 }
 
+/// A jff to work with: the test jff, or the real one, which has to have the user's permission for
+/// everything.
+pub struct Jff {
+    pub socket: PathBuf,
+    pub real: bool,
+}
+
+impl Jff {
+    fn line(&self, request: &str) -> String {
+        match (self.real, request.strip_prefix("open ")) {
+            (false, _) => request.into(),
+            (true, Some(app)) => format!("control-open {app}"),
+            (true, None) => format!("control-do {request}"),
+        }
+    }
+
+    pub fn talk(&self, request: &str) -> Result<String> {
+        talk(&self.socket, &self.line(request))
+    }
+
+    pub fn ask(&self, request: &str) -> Result<Value> {
+        ask(&self.socket, &self.line(request))
+    }
+
+    /// Its Wayland socket.
+    pub fn display(&self) -> PathBuf {
+        self.socket.with_file_name(display(&self.socket))
+    }
+}
+
 pub fn answers(socket: &Path) -> bool {
     talk(socket, "ping").is_ok_and(|reply| reply.contains("\"pong\""))
 }
@@ -189,6 +219,14 @@ mod tests {
         ] {
             assert!(query(what, arg).is_err_and(|e| !e.0.contains("no running")), "{what} {arg:?}");
         }
+    }
+
+    #[test]
+    fn the_real_one_is_asked_for_permission() {
+        let line = |real, request| Jff { socket: PathBuf::new(), real }.line(request);
+        assert_eq!(line(false, "click left"), "click left");
+        assert_eq!(line(true, "click left"), "control-do click left");
+        assert_eq!(line(true, "open Text Editor"), "control-open Text Editor");
     }
 
     #[test]
